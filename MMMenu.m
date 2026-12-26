@@ -16,8 +16,32 @@ static void logLine(NSString *s) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *p = [docs stringByAppendingPathComponent:@"mm.log"];
     NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    if (old.length > 8000) old = [old substringFromIndex:old.length - 8000];
+    if (old.length > 16000) old = [old substringFromIndex:old.length - 16000];
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static BOOL hasStamina(NSData *d) {
+    if (!d || d.length == 0) return NO;
+    NSUInteger n = d.length > 6000 ? 6000 : d.length;
+    NSData *sub = [d subdataWithRange:NSMakeRange(0, n)];
+    NSString *s = [[NSString alloc] initWithData:sub encoding:NSUTF8StringEncoding];
+    if (!s) s = [[NSString alloc] initWithData:sub encoding:NSISOLatin1StringEncoding];
+    return s && [s rangeOfString:@"stamina" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+static NSString *snippet(NSData *d) {
+    if (!d || d.length == 0) return @"";
+    NSUInteger n = d.length > 6000 ? 6000 : d.length;
+    NSData *sub = [d subdataWithRange:NSMakeRange(0, n)];
+    NSString *s = [[NSString alloc] initWithData:sub encoding:NSUTF8StringEncoding];
+    if (!s) s = [[NSString alloc] initWithData:sub encoding:NSISOLatin1StringEncoding];
+    if (!s) return @"(bin)";
+    NSRange r = [s rangeOfString:@"stamina" options:NSCaseInsensitiveSearch];
+    if (r.location == NSNotFound) r = NSMakeRange(0, s.length > 200 ? 200 : s.length);
+    NSUInteger start = r.location > 160 ? r.location - 160 : 0;
+    NSUInteger len = s.length - start;
+    if (len > 360) len = 360;
+    return [s substringWithRange:NSMakeRange(start, len)];
 }
 
 #define MAX_HITS 32768
@@ -133,6 +157,95 @@ static void writeHits(int32_t value) {
 }
 @end
 static MMM *gTarget;
+
+#pragma mark - network log
+
+@interface MMDlg : NSProxy
+{
+    id _t;
+}
++ (instancetype)wrap:(id)t;
+@end
+@implementation MMDlg
++ (instancetype)wrap:(id)t {
+    MMDlg *w = [MMDlg alloc];
+    w->_t = t;
+    return w;
+}
+- (BOOL)respondsToSelector:(SEL)s { return [_t respondsToSelector:s]; }
+- (id)methodSignatureForSelector:(SEL)s { return [_t methodSignatureForSelector:s]; }
+- (void)forwardInvocation:(NSInvocation *)inv { [inv invokeWithTarget:_t]; }
+
+- (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d {
+    if (hasStamina(d))
+        logLine([NSString stringWithFormat:@"RESP %@ :: %@", t.originalRequest.URL.path ?: @"", snippet(d)]);
+    if ([_t respondsToSelector:_cmd]) [_t URLSession:s dataTask:t didReceiveData:d];
+}
+@end
+
+static void logReq(NSURLRequest *req, NSData *body) {
+    if (!req) return;
+    NSData *b = body ?: req.HTTPBody;
+    NSString *p = req.URL.path ?: @"";
+    BOOL urlHit = [p rangeOfString:@"stamina" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    if (urlHit || hasStamina(b))
+        logLine([NSString stringWithFormat:@"REQ %@ %@ :: %@", req.HTTPMethod ?: @"?", p, hasStamina(b) ? snippet(b) : @"-"]);
+}
+
+static IMP o_ch, o_del, o_plain, o_up, o_upd, o_sess;
+
+static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
+    logReq(req, nil);
+    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+        if (hasStamina(d))
+            logLine([NSString stringWithFormat:@"RESP %@ :: %@", req.URL.path ?: @"", snippet(d)]);
+        if (ch) ch(d, r, e);
+    };
+    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
+}
+static id h_del(id self, SEL _cmd, NSURLRequest *req, id del) {
+    logReq(req, nil);
+    return ((id (*)(id, SEL, NSURLRequest *, id))o_del)(self, _cmd, req, del);
+}
+static id h_plain(id self, SEL _cmd, NSURLRequest *req) {
+    logReq(req, nil);
+    return ((id (*)(id, SEL, NSURLRequest *))o_plain)(self, _cmd, req);
+}
+static id h_up(id self, SEL _cmd, NSURLRequest *req, NSData *data) {
+    logReq(req, data);
+    return ((id (*)(id, SEL, NSURLRequest *, NSData *))o_up)(self, _cmd, req, data);
+}
+static id h_upd(id self, SEL _cmd, NSURLRequest *req, NSData *data, id del) {
+    logReq(req, data);
+    return ((id (*)(id, SEL, NSURLRequest *, NSData *, id))o_upd)(self, _cmd, req, data, del);
+}
+static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOperationQueue *q) {
+    id d = del ? [MMDlg wrap:del] : del;
+    return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, d, q);
+}
+
+static void swizzle(Class c, SEL sel, IMP repl, IMP *store) {
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) return;
+    *store = method_getImplementation(m);
+    method_setImplementation(m, repl);
+}
+static void swizzleClass(Class c, SEL sel, IMP repl, IMP *store) {
+    Method m = class_getClassMethod(c, sel);
+    if (!m) return;
+    *store = method_getImplementation(m);
+    method_setImplementation(m, repl);
+}
+
+static void installNetHooks(void) {
+    swizzle(NSURLSession.class, @selector(dataTaskWithRequest:completionHandler:), (IMP)h_ch, &o_ch);
+    swizzle(NSURLSession.class, @selector(dataTaskWithRequest:delegate:), (IMP)h_del, &o_del);
+    swizzle(NSURLSession.class, @selector(dataTaskWithRequest:), (IMP)h_plain, &o_plain);
+    swizzle(NSURLSession.class, @selector(uploadTaskWithRequest:fromData:), (IMP)h_up, &o_up);
+    swizzle(NSURLSession.class, @selector(uploadTaskWithRequest:fromData:delegate:), (IMP)h_upd, &o_upd);
+    swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
+    logLine(@"net hooks installed");
+}
 
 static UIWindowScene *activeScene(void) {
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
@@ -252,6 +365,7 @@ static void logEnv(void) {
 
 __attribute__((constructor)) static void start(void) {
     logEnv();
+    installNetHooks();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
