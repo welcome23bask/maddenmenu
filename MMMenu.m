@@ -3,8 +3,13 @@
 #import <mach/mach.h>
 #import <mach/vm_region.h>
 #import <mach-o/dyld.h>
+#import <Security/Security.h>
 #import <dlfcn.h>
 #import <unistd.h>
+
+typedef struct __SecTask *SecTaskRef;
+extern SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
+extern CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
 
 static UIWindow *gMenuWin;
 static UIView *gPanel;
@@ -19,6 +24,45 @@ static void logLine(NSString *s) {
     NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"";
     if (old.length > 16000) old = [old substringFromIndex:old.length - 16000];
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static void logEnv(void) {
+    uint32_t n = _dyld_image_count();
+    BOOL unity = NO;
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "UnityFramework")) unity = YES;
+    }
+    BOOL il2 = dlsym(RTLD_DEFAULT, "il2cpp_domain_get") != NULL;
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    logLine([NSString stringWithFormat:@"env images=%u unity=%d il2cpp=%d bundle=%@ ver=%@ exe=%@",
+             n, unity, il2, info[@"CFBundleIdentifier"], info[@"CFBundleShortVersionString"], info[@"CFBundleExecutable"]]);
+}
+
+static void logEnts(void) {
+    SecTaskRef t = SecTaskCreateFromSelf(kCFAllocatorDefault);
+    if (!t) { logLine(@"sectask fail"); return; }
+    const char *keys[] = { "application-identifier", "keychain-access-groups", "aps-environment",
+                           "com.apple.developer.game-center", "com.apple.developer.applesignin",
+                           "com.apple.developer.associated-domains", "get-task-allow",
+                           "com.apple.developer.team-identifier" };
+    for (int i = 0; i < 8; i++) {
+        CFStringRef k = (__bridge CFStringRef)[NSString stringWithUTF8String:keys[i]];
+        CFTypeRef v = SecTaskCopyValueForEntitlement(t, k, NULL);
+        logLine([NSString stringWithFormat:@"ent %s = %@", keys[i], v ? (__bridge id)v : @"(null)"]);
+        if (v) CFRelease(v);
+    }
+    CFRelease((CFTypeRef)t);
+}
+
+static void logKeychain(void) {
+    NSDictionary *q = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                         (__bridge id)kSecAttrService: @"mmtest",
+                         (__bridge id)kSecAttrAccount: @"mmtest",
+                         (__bridge id)kSecValueData: [@"x" dataUsingEncoding:NSUTF8StringEncoding] };
+    SecItemDelete((__bridge CFDictionaryRef)q);
+    OSStatus st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+    logLine([NSString stringWithFormat:@"keychain add=%d", (int)st]);
 }
 
 static BOOL hasStamina(NSData *d) {
@@ -354,25 +398,14 @@ static void build(void) {
     [gPanel addSubview:l3];
 }
 
-static void logEnv(void) {
-    uint32_t n = _dyld_image_count();
-    BOOL unity = NO;
-    for (uint32_t i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (nm && strstr(nm, "UnityFramework")) unity = YES;
-    }
-    BOOL il2 = dlsym(RTLD_DEFAULT, "il2cpp_domain_get") != NULL;
-    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
-    logLine([NSString stringWithFormat:@"env images=%u unity=%d il2cpp=%d bundle=%@ ver=%@ exe=%@",
-             n, unity, il2, info[@"CFBundleIdentifier"], info[@"CFBundleShortVersionString"], info[@"CFBundleExecutable"]]);
-}
-
 __attribute__((constructor)) static void start(void) {
     logEnv();
+    logEnts();
+    logKeychain();
     installNetHooks();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
-    [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+    [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block^(NSTimer *t) {
         if (gFreezeOn && gHitCount > 0) writeHits(gFreezeVal);
     }];
 }
