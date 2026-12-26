@@ -1,6 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
+#import <mach/vm_region.h>
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <unistd.h>
@@ -28,8 +28,8 @@ static int32_t gFreezeVal = 0;
 
 static void scanFor(int32_t value) {
     int hits = 0;
-    mach_vm_address_t addr = 0;
-    mach_vm_size_t size = 0;
+    vm_address_t addr = 0;
+    vm_size_t size = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t ic;
     mach_port_t obj;
@@ -38,16 +38,16 @@ static void scanFor(int32_t value) {
     if (!buf) return;
     while (hits < MAX_HITS) {
         ic = VM_REGION_BASIC_INFO_COUNT_64;
-        kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size,
-                                          VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &ic, &obj);
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size,
+                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &ic, &obj);
         if (kr != KERN_SUCCESS || size == 0) break;
         if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)) {
-            mach_vm_address_t a = addr;
-            mach_vm_size_t rem = size;
+            vm_address_t a = addr;
+            vm_size_t rem = size;
             while (rem > 0 && hits < MAX_HITS) {
-                mach_vm_size_t chunk = rem > CH ? CH : rem;
-                mach_vm_size_t got = 0;
-                if (mach_vm_read_overwrite(mach_task_self(), a, chunk, (mach_vm_address_t)buf, &got) == KERN_SUCCESS && got >= 4) {
+                vm_size_t chunk = rem > CH ? CH : rem;
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), a, chunk, (vm_address_t)buf, &got) == KERN_SUCCESS && got >= 4) {
                     for (size_t off = 0; off + 4 <= got; off += 4) {
                         int32_t v;
                         memcpy(&v, buf + off, 4);
