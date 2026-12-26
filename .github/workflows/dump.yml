@@ -1,0 +1,40 @@
+name: dump
+on: [workflow_dispatch]
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: get ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download clean -p '*.ipa' -D .
+      - name: unpack
+        run: |
+          python3 - <<'EOF'
+          import zipfile, glob, os
+          ipa = glob.glob("*.ipa")[0]
+          with zipfile.ZipFile(ipa) as z:
+              z.extractall("work")
+          print("unpacked", ipa)
+          for root, dirs, files in os.walk("work/Payload"):
+              for f in files:
+                  p = os.path.join(root, f)
+                  if os.path.getsize(p) > 3000000:
+                      print(os.path.getsize(p), p)
+          EOF
+      - name: strings
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils
+          EXE=$(find work -type f -name madden | head -1)
+          echo "exe=$EXE"
+          ls -la "$EXE"
+          strings -n 5 "$EXE" > s.txt
+          echo "total strings: $(wc -l < s.txt)"
+          echo "--- STAMINA ---"
+          grep -i stamina s.txt | sort -u | head -80
+          echo "--- ENERGY ---"
+          grep -i energy s.txt | sort -u | head -40
+          echo "--- CLASSES (stamina/energy/event/player) ---"
+          grep "OBJC_CLASS_\$" s.txt | grep -iE "stamina|energy|event|player|team|challenge" | sort -u | head -60
