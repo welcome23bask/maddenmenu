@@ -174,6 +174,9 @@ static MMM *gTarget;
     return w;
 }
 - (BOOL)respondsToSelector:(SEL)s { return [_t respondsToSelector:s]; }
+- (BOOL)conformsToProtocol:(Protocol *)p { return [_t conformsToProtocol:p]; }
+- (BOOL)isKindOfClass:(Class)c { return [_t isKindOfClass:c]; }
+- (BOOL)isMemberOfClass:(Class)c { return [_t isMemberOfClass:c]; }
 - (id)methodSignatureForSelector:(SEL)s { return [_t methodSignatureForSelector:s]; }
 - (void)forwardInvocation:(NSInvocation *)inv { [inv invokeWithTarget:_t]; }
 
