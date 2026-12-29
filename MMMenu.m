@@ -405,7 +405,7 @@ __attribute__((constructor)) static void start(void) {
     installNetHooks();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
-    [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block^(NSTimer *t) {
+    [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
         if (gFreezeOn && gHitCount > 0) writeHits(gFreezeVal);
     }];
 }
