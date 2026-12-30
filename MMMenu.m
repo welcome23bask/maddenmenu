@@ -37,7 +37,11 @@ typedef struct { const void *replacement; const void *replacee; } dyld_interpose
 static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 static int (*orig_connect)(int, const struct sockaddr *, socklen_t);
 static CFTypeRef (*orig_SecTaskCopy)(SecTaskRef, CFStringRef, CFErrorRef *);
-static SecTaskRef (*orig_SecTaskCreate)(CFAllocatorRef);
+static OSStatus (*orig_SecCodeCopySelf)(SecCSFlags, SecCodeRef *);
+static OSStatus (*orig_SecCodeCopySigningInfo)(SecCodeRef, SecCSFlags, CFDictionaryRef *);
+static OSStatus (*orig_SecStaticCodeCreateWithPath)(CFURLRef, SecCSFlags, SecStaticCodeRef *);
+static OSStatus (*orig_SecStaticCodeCheckValidity)(SecStaticCodeRef, SecCSFlags, SecRequirementRef);
+static OSStatus (*orig_SecRequirementCreateWithString)(CFStringRef, SecCSFlags, SecRequirementRef *);
 
 static int my_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
     if (node && gDnsSeen) {
@@ -81,32 +85,69 @@ static CFTypeRef my_SecTaskCopy(SecTaskRef task, CFStringRef entitlement, CFErro
     return orig_SecTaskCopy(task, entitlement, error);
 }
 
-static SecTaskRef my_SecTaskCreate(CFAllocatorRef a) {
-    logLine(@"SECTASK create");
-    if (!orig_SecTaskCreate) return NULL;
-    return orig_SecTaskCreate(a);
+static OSStatus my_SecCodeCopySelf(SecCSFlags flags, SecCodeRef *self) {
+    logLine(@"SECCODE CopySelf");
+    if (!orig_SecCodeCopySelf) return -1;
+    return orig_SecCodeCopySelf(flags, self);
 }
 
-static void installNetInterpose(void) {
+static OSStatus my_SecCodeCopySigningInfo(SecCodeRef code, SecCSFlags flags, CFDictionaryRef *info) {
+    if (!orig_SecCodeCopySigningInfo) return -1;
+    OSStatus st = orig_SecCodeCopySigningInfo(code, flags, info);
+    if (info && *info) {
+        NSDictionary *d = (__bridge NSDictionary *)*info;
+        logLine([NSString stringWithFormat:@"SECCODE info id=%@ team=%@", d[@"identifier"] ?: @"-", d[@"teamidentifier"] ?: @"-"]);
+    } else {
+        logLine([NSString stringWithFormat:@"SECCODE info st=%d", (int)st]);
+    }
+    return st;
+}
+
+static OSStatus my_SecStaticCodeCreateWithPath(CFURLRef path, SecCSFlags flags, SecStaticCodeRef *staticCode) {
+    logLine([NSString stringWithFormat:@"SECCODE createWithPath %@", (__bridge NSURL *)path]);
+    if (!orig_SecStaticCodeCreateWithPath) return -1;
+    return orig_SecStaticCodeCreateWithPath(path, flags, staticCode);
+}
+
+static OSStatus my_SecStaticCodeCheckValidity(SecStaticCodeRef code, SecCSFlags flags, SecRequirementRef req) {
+    if (!orig_SecStaticCodeCheckValidity) return -1;
+    OSStatus st = orig_SecStaticCodeCheckValidity(code, flags, req);
+    logLine([NSString stringWithFormat:@"SECCODE checkValidity st=%d flags=%u", (int)st, (unsigned)flags]);
+    return st;
+}
+
+static OSStatus my_SecRequirementCreateWithString(CFStringRef text, SecCSFlags flags, SecRequirementRef *req) {
+    logLine([NSString stringWithFormat:@"SECCODE requirement %@", (__bridge NSString *)text]);
+    if (!orig_SecRequirementCreateWithString) return -1;
+    return orig_SecRequirementCreateWithString(text, flags, req);
+}
+
+static void installInterposes(void) {
     orig_getaddrinfo = dlsym(RTLD_DEFAULT, "getaddrinfo");
     orig_connect = dlsym(RTLD_DEFAULT, "connect");
     orig_SecTaskCopy = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
-    orig_SecTaskCreate = dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf");
+    orig_SecCodeCopySelf = dlsym(RTLD_DEFAULT, "SecCodeCopySelf");
+    orig_SecCodeCopySigningInfo = dlsym(RTLD_DEFAULT, "SecCodeCopySigningInformation");
+    orig_SecStaticCodeCreateWithPath = dlsym(RTLD_DEFAULT, "SecStaticCodeCreateWithPath");
+    orig_SecStaticCodeCheckValidity = dlsym(RTLD_DEFAULT, "SecStaticCodeCheckValidity");
+    orig_SecRequirementCreateWithString = dlsym(RTLD_DEFAULT, "SecRequirementCreateWithString");
     void *dyi = dlsym(RTLD_DEFAULT, "dyld_dynamic_interpose");
-    logLine([NSString stringWithFormat:@"interpose gai=%p con=%p sectask=%p dyi=%p",
-             orig_getaddrinfo, orig_connect, orig_SecTaskCopy, dyi]);
-    if (!dyi || !orig_getaddrinfo || !orig_connect) return;
-    dyld_interpose_tuple t[4] = {
+    logLine([NSString stringWithFormat:@"interpose dyi=%p code=%p", dyi, orig_SecCodeCopySelf]);
+    if (!dyi) return;
+    dyld_interpose_tuple t[8] = {
         { (const void *)&my_getaddrinfo, (const void *)orig_getaddrinfo },
         { (const void *)&my_connect, (const void *)orig_connect },
         { (const void *)&my_SecTaskCopy, (const void *)orig_SecTaskCopy },
-        { (const void *)&my_SecTaskCreate, (const void *)orig_SecTaskCreate }
+        { (const void *)&my_SecCodeCopySelf, (const void *)orig_SecCodeCopySelf },
+        { (const void *)&my_SecCodeCopySigningInfo, (const void *)orig_SecCodeCopySigningInfo },
+        { (const void *)&my_SecStaticCodeCreateWithPath, (const void *)orig_SecStaticCodeCreateWithPath },
+        { (const void *)&my_SecStaticCodeCheckValidity, (const void *)orig_SecStaticCodeCheckValidity },
+        { (const void *)&my_SecRequirementCreateWithString, (const void *)orig_SecRequirementCreateWithString }
     };
-    ((void (*)(const struct mach_header *, const dyld_interpose_tuple *, size_t))dyi)(_dyld_get_image_header(0), t, 4);
+    ((void (*)(const struct mach_header *, const dyld_interpose_tuple *, size_t))dyi)(_dyld_get_image_header(0), t, 8);
     logLine(@"interpose installed");
 }
 
-/* make the app look like a production App Store install: .../StoreKit/receipt instead of .../sandboxReceipt */
 static void hookReceiptURL(void) {
     Method m = class_getInstanceMethod(NSBundle.class, @selector(appStoreReceiptURL));
     if (!m) { logLine(@"no appStoreReceiptURL"); return; }
@@ -538,7 +579,7 @@ __attribute__((constructor)) static void start(void) {
     logKeychain();
     hookReceiptURL();
     installNetHooks();
-    installNetInterpose();
+    installInterposes();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
