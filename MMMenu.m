@@ -45,44 +45,128 @@ static void redirectOutput(void) {
     logLine(@"output redirected");
 }
 
-#pragma mark - ea class dump
+#pragma mark - keychain access group fix
 
-static void dumpClass(Class c) {
-    if (!c) return;
-    const char *cn = class_getName(c);
-    Class sup = class_getSuperclass(c);
-    logLine([NSString stringWithFormat:@"== %s : %s", cn, sup ? class_getName(sup) : "nil"]);
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(c, &n);
-    for (unsigned int i = 0; i < n && i < 20; i++)
-        logLine([NSString stringWithFormat:@"  - %@", NSStringFromSelector(method_getName(ms[i]))]);
-    free(ms);
-    Class mc = object_getClass(c);
-    ms = class_copyMethodList(mc, &n);
-    for (unsigned int i = 0; i < n && i < 20; i++)
-        logLine([NSString stringWithFormat:@"  + %@", NSStringFromSelector(method_getName(ms[i]))]);
-    free(ms);
+static CFDictionaryRef stripGroup(CFDictionaryRef q) {
+    if (!q) return NULL;
+    if (!CFDictionaryContainsKey(q, kSecAttrAccessGroup)) return NULL;
+    CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, q);
+    if (m) CFDictionaryRemoveValue(m, kSecAttrAccessGroup);
+    return m;
 }
 
-static void dumpEaClasses(void) {
+static OSStatus my_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    CFDictionaryRef m = stripGroup(query);
+    static int n = 0;
+    if (n < 5) {
+        n++;
+        CFTypeRef g = query ? CFDictionaryGetValue(query, kSecAttrAccessGroup) : NULL;
+        logLine([NSString stringWithFormat:@"KC copy group=%@ stripped=%d", g ? (__bridge id)g : @"-", m != NULL]);
+    }
+    OSStatus st = SecItemCopyMatching(m ? m : query, result);
+    if (n <= 5) logLine([NSString stringWithFormat:@"KC copy st=%d", (int)st]);
+    if (m) CFRelease(m);
+    return st;
+}
+
+static OSStatus my_SecItemAdd(CFDictionaryRef query, CFTypeRef *result) {
+    CFDictionaryRef m = stripGroup(query);
+    static int n = 0;
+    if (n < 5) {
+        n++;
+        CFTypeRef g = query ? CFDictionaryGetValue(query, kSecAttrAccessGroup) : NULL;
+        logLine([NSString stringWithFormat:@"KC add group=%@ stripped=%d", g ? (__bridge id)g : @"-", m != NULL]);
+    }
+    OSStatus st = SecItemAdd(m ? m : query, result);
+    if (n <= 5) logLine([NSString stringWithFormat:@"KC add st=%d", (int)st]);
+    if (m) CFRelease(m);
+    return st;
+}
+
+static OSStatus my_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs) {
+    CFDictionaryRef mq = stripGroup(query);
+    CFDictionaryRef ma = stripGroup(attrs);
+    OSStatus st = SecItemUpdate(mq ? mq : query, ma ? ma : attrs);
+    if (mq) CFRelease(mq);
+    if (ma) CFRelease(ma);
+    return st;
+}
+
+static OSStatus my_SecItemDelete(CFDictionaryRef query) {
+    CFDictionaryRef m = stripGroup(query);
+    OSStatus st = SecItemDelete(m ? m : query);
+    if (m) CFRelease(m);
+    return st;
+}
+
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+_ii_kc1 __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_SecItemCopyMatching, (const void *)&SecItemCopyMatching };
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+_ii_kc2 __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_SecItemAdd, (const void *)&SecItemAdd };
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+_ii_kc3 __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_SecItemUpdate, (const void *)&SecItemUpdate };
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+_ii_kc4 __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_SecItemDelete, (const void *)&SecItemDelete };
+
+#pragma mark - ea class recon
+
+static void logEaClassNames(void) {
     int n = objc_getClassList(NULL, 0);
     if (n <= 0) return;
     __unsafe_unretained Class *cls = (__unsafe_unretained Class *)malloc(sizeof(Class) * n);
     if (!cls) return;
     n = objc_getClassList(cls, n);
-    int done = 0;
+    int hits = 0;
     for (int i = 0; i < n; i++) {
         const char *nm = class_getName(cls[i]);
         if (!nm) continue;
-        if (strncmp(nm, "Eadp", 4) == 0 ||
-            strcmp(nm, "PegasusKit.GRPCClient") == 0 ||
-            strcmp(nm, "GRPCURLSessionTransportInternal.URLSessionTransport") == 0) {
-            dumpClass(cls[i]);
-            done++;
+        NSString *s = [NSString stringWithUTF8String:nm];
+        if (!s) continue;
+        if ([s rangeOfString:@"eadp" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            if (hits < 20) logLine([NSString stringWithFormat:@"EA %@", s]);
+            hits++;
         }
     }
-    logLine([NSString stringWithFormat:@"DUMP classes=%d", done]);
+    logLine([NSString stringWithFormat:@"EA total=%d", hits]);
     free((void *)cls);
+}
+
+static void hookEadpLogger(void) {
+    Class lc = NSClassFromString(@"EadpSdkLogger");
+    if (!lc) { logLine(@"EadpSdkLogger missing"); return; }
+
+    SEL sel = NSSelectorFromString(@"write:message:");
+    Method m = class_getInstanceMethod(lc, sel);
+    if (m) {
+        NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+        const char *t3 = [sig numberOfArguments] > 3 ? [sig getArgumentTypeAtIndex:3] : "?";
+        BOOL thirdIsObj = (t3[0] == '@');
+        IMP orig = method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id me, uintptr_t a, uintptr_t b) {
+            NSString *msg = thirdIsObj ? [(__bridge id)(void *)b description]
+                                       : [NSString stringWithFormat:@"%lu", (unsigned long)b];
+            logLine([NSString stringWithFormat:@"ELOG %ld :: %@", (long)a, msg ?: @"-"]);
+            ((void (*)(id, SEL, uintptr_t, uintptr_t))orig)(me, sel, a, b);
+        }));
+        logLine(@"ELOG hooked");
+    } else {
+        logLine(@"ELOG write:message: missing");
+    }
+}
+
+static void hookEadpCred(void) {
+    Class cc = NSClassFromString(@"EadpCredentialHandler");
+    if (!cc) { logLine(@"EadpCredentialHandler missing"); return; }
+    SEL sel = NSSelectorFromString(@"initWithCallback:");
+    Method m = class_getInstanceMethod(cc, sel);
+    if (m) {
+        IMP orig = method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id me, id cb) {
+            logLine(@"CRED initWithCallback");
+            return ((id (*)(id, SEL, id))orig)(me, sel, cb);
+        }));
+    }
+    logLine(@"CRED hooks installed");
 }
 
 #pragma mark - receipt
@@ -133,30 +217,6 @@ static void hookDeviceCheck(void) {
                 return r;
             }));
         }
-        Method g = class_getInstanceMethod(dc, @selector(generateKeyWithCompletionHandler:));
-        if (g) {
-            IMP orig = method_getImplementation(g);
-            method_setImplementation(g, imp_implementationWithBlock(^(id me, id ch) {
-                logLine(@"appattest generateKey called");
-                void (^w)(NSString *, NSError *) = ^(NSString *k, NSError *e) {
-                    logLine([NSString stringWithFormat:@"appattest key=%@ err=%ld", k ?: @"-", (long)e.code]);
-                    if (ch) ((void (^)(NSString *, NSError *))ch)(k, e);
-                };
-                ((void (*)(id, SEL, id))orig)(me, @selector(generateKeyWithCompletionHandler:), w);
-            }));
-        }
-        Method a = class_getInstanceMethod(dc, @selector(attestKey:clientDataHash:completionHandler:));
-        if (a) {
-            IMP orig = method_getImplementation(a);
-            method_setImplementation(a, imp_implementationWithBlock(^(id me, NSString *keyId, NSData *hash, id ch) {
-                logLine([NSString stringWithFormat:@"appattest attest key=%@ len=%lu", keyId ?: @"-", (unsigned long)hash.length]);
-                void (^w)(NSData *, NSError *) = ^(NSData *att, NSError *e) {
-                    logLine([NSString stringWithFormat:@"appattest attest len=%lu err=%ld", (unsigned long)att.length, (long)e.code]);
-                    if (ch) ((void (^)(NSData *, NSError *))ch)(att, e);
-                };
-                ((void (*)(id, SEL, NSString *, NSData *, id))orig)(me, @selector(attestKey:clientDataHash:completionHandler:), keyId, hash, w);
-            }));
-        }
         logLine(@"appattest hooks installed");
     } else {
         logLine(@"DCAppAttestService missing");
@@ -172,18 +232,6 @@ static void hookDeviceCheck(void) {
                 static BOOL once = NO;
                 if (!once) { once = YES; logLine([NSString stringWithFormat:@"dcdevice isSupported=%d", r]); }
                 return r;
-            }));
-        }
-        Method t = class_getInstanceMethod(dcd, @selector(generateTokenWithCompletionHandler:));
-        if (t) {
-            IMP orig = method_getImplementation(t);
-            method_setImplementation(t, imp_implementationWithBlock(^(id me, id ch) {
-                logLine(@"dcdevice generateToken called");
-                void (^w)(NSData *, NSError *) = ^(NSData *tok, NSError *e) {
-                    logLine([NSString stringWithFormat:@"dcdevice token len=%lu err=%ld", (unsigned long)tok.length, (long)e.code]);
-                    if (ch) ((void (^)(NSData *, NSError *))ch)(tok, e);
-                };
-                ((void (*)(id, SEL, id))orig)(me, @selector(generateTokenWithCompletionHandler:), w);
             }));
         }
         logLine(@"dcdevice hooks installed");
@@ -429,7 +477,7 @@ static void logReq(NSURLRequest *req, NSData *body) {
         logLine([NSString stringWithFormat:@"REQBODY %@ :: %@", p, snippet(b)]);
 }
 
-static IMP o_ch, o_del, o_plain, o_up, o_upd, o_sess;
+static IMP o_ch, o_del, o_plain, o_up, o_upd, o_sess, o_url_ch, o_url;
 
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     logReq(req, nil);
@@ -466,6 +514,14 @@ static id h_sess(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id del, NSOp
     id d = del ? [MMDlg wrap:del] : del;
     return ((id (*)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *))o_sess)(self, _cmd, cfg, d, q);
 }
+static id h_url_ch(id self, SEL _cmd, NSURL *url, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
+    logLine([NSString stringWithFormat:@"REQ GET %@%@", url.host ?: @"", url.path ?: @""]);
+    return ((id (*)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))o_url_ch)(self, _cmd, url, ch);
+}
+static id h_url(id self, SEL _cmd, NSURL *url) {
+    logLine([NSString stringWithFormat:@"REQ GET %@%@", url.host ?: @"", url.path ?: @""]);
+    return ((id (*)(id, SEL, NSURL *))o_url)(self, _cmd, url);
+}
 
 static void swizzle(Class c, SEL sel, IMP repl, IMP *store) {
     Method m = class_getInstanceMethod(c, sel);
@@ -484,6 +540,8 @@ static void installNetHooks(void) {
     swizzle(NSURLSession.class, @selector(dataTaskWithRequest:completionHandler:), (IMP)h_ch, &o_ch);
     swizzle(NSURLSession.class, @selector(dataTaskWithRequest:delegate:), (IMP)h_del, &o_del);
     swizzle(NSURLSession.class, @selector(dataTaskWithRequest:), (IMP)h_plain, &o_plain);
+    swizzle(NSURLSession.class, @selector(dataTaskWithURL:completionHandler:), (IMP)h_url_ch, &o_url_ch);
+    swizzle(NSURLSession.class, @selector(dataTaskWithURL:), (IMP)h_url, &o_url);
     swizzle(NSURLSession.class, @selector(uploadTaskWithRequest:fromData:), (IMP)h_up, &o_up);
     swizzle(NSURLSession.class, @selector(uploadTaskWithRequest:fromData:delegate:), (IMP)h_upd, &o_upd);
     swizzleClass(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)h_sess, &o_sess);
@@ -596,12 +654,13 @@ static void build(void) {
 __attribute__((constructor)) static void start(void) {
     redirectOutput();
     logEnv();
-    dumpEaClasses();
     logEnts();
     logKeychain();
     hookReceiptURL();
     logReceipt();
     hookDeviceCheck();
+    hookEadpLogger();
+    hookEadpCred();
     installNetHooks();
     logLine(@"ctor done");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
