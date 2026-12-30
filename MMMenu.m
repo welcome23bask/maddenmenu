@@ -51,13 +51,13 @@ static void dumpClassMethods(Class c, const char *tag) {
     unsigned int n = 0;
     Method *ms = class_copyMethodList(c, &n);
     logLine([NSString stringWithFormat:@"%s -%u %s", tag, n, class_getName(c)]);
-    for (unsigned int i = 0; i < n && i < 30; i++)
+    for (unsigned int i = 0; i < n && i < 40; i++)
         logLine([NSString stringWithFormat:@"%s - %@  %s", tag, NSStringFromSelector(method_getName(ms[i])), method_getTypeEncoding(ms[i])]);
     free(ms);
     Class mc = object_getClass(c);
     ms = class_copyMethodList(mc, &n);
     logLine([NSString stringWithFormat:@"%s +%u %s", tag, n, class_getName(c)]);
-    for (unsigned int i = 0; i < n && i < 30; i++)
+    for (unsigned int i = 0; i < n && i < 40; i++)
         logLine([NSString stringWithFormat:@"%s + %@  %s", tag, NSStringFromSelector(method_getName(ms[i])), method_getTypeEncoding(ms[i])]);
     free(ms);
 }
@@ -111,7 +111,10 @@ static BOOL tryShow(Class c, id inst) {
             SEL sel = method_getName(ms[i]);
             NSString *name = NSStringFromSelector(sel);
             NSString *low = name.lowercaseString;
-            if (!([low containsString:@"show"] && [low containsString:@"offer"])) continue;
+            BOOL want = [low containsString:@"show"] || [low containsString:@"present"] ||
+                        [low containsString:@"open"] || [low containsString:@"display"] ||
+                        [low containsString:@"launch"] || [low containsString:@"offerwall"];
+            if (!want) continue;
             NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(ms[i])];
             NSUInteger na = sig ? sig.numberOfArguments : 0;
             if (na == 2) {
@@ -137,6 +140,7 @@ static BOOL tryShow(Class c, id inst) {
 }
 
 static void triggerOfferWall(void) {
+    dumpOfferwallClasses();
     NSArray *names = @[@"UADSOfferwall", @"GluAdsTapjoyOfferWallManager", @"GluAdsTapjoy"];
     for (NSString *cn in names) {
         Class c = NSClassFromString(cn);
@@ -708,7 +712,6 @@ __attribute__((constructor)) static void start(void) {
     logReceipt();
     hookDeviceCheck();
     installNetHooks();
-    dumpOfferwallClasses();
     logLine(@"ctor done");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
