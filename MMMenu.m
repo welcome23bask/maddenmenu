@@ -108,67 +108,6 @@ _ii_kc3 __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_Sec
 __attribute__((used)) static struct { const void *replacement; const void *replacee; }
 _ii_kc4 __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_SecItemDelete, (const void *)&SecItemDelete };
 
-#pragma mark - ea class recon
-
-static void logEaClassNames(void) {
-    int n = objc_getClassList(NULL, 0);
-    if (n <= 0) return;
-    __unsafe_unretained Class *cls = (__unsafe_unretained Class *)malloc(sizeof(Class) * n);
-    if (!cls) return;
-    n = objc_getClassList(cls, n);
-    int hits = 0;
-    for (int i = 0; i < n; i++) {
-        const char *nm = class_getName(cls[i]);
-        if (!nm) continue;
-        NSString *s = [NSString stringWithUTF8String:nm];
-        if (!s) continue;
-        if ([s rangeOfString:@"eadp" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            if (hits < 20) logLine([NSString stringWithFormat:@"EA %@", s]);
-            hits++;
-        }
-    }
-    logLine([NSString stringWithFormat:@"EA total=%d", hits]);
-    free((void *)cls);
-}
-
-static void hookEadpLogger(void) {
-    Class lc = NSClassFromString(@"EadpSdkLogger");
-    if (!lc) { logLine(@"EadpSdkLogger missing"); return; }
-
-    SEL sel = NSSelectorFromString(@"write:message:");
-    Method m = class_getInstanceMethod(lc, sel);
-    if (m) {
-        NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
-        const char *t3 = [sig numberOfArguments] > 3 ? [sig getArgumentTypeAtIndex:3] : "?";
-        BOOL thirdIsObj = (t3[0] == '@');
-        IMP orig = method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id me, uintptr_t a, uintptr_t b) {
-            NSString *msg = thirdIsObj ? [(__bridge id)(void *)b description]
-                                       : [NSString stringWithFormat:@"%lu", (unsigned long)b];
-            logLine([NSString stringWithFormat:@"ELOG %ld :: %@", (long)a, msg ?: @"-"]);
-            ((void (*)(id, SEL, uintptr_t, uintptr_t))orig)(me, sel, a, b);
-        }));
-        logLine(@"ELOG hooked");
-    } else {
-        logLine(@"ELOG write:message: missing");
-    }
-}
-
-static void hookEadpCred(void) {
-    Class cc = NSClassFromString(@"EadpCredentialHandler");
-    if (!cc) { logLine(@"EadpCredentialHandler missing"); return; }
-    SEL sel = NSSelectorFromString(@"initWithCallback:");
-    Method m = class_getInstanceMethod(cc, sel);
-    if (m) {
-        IMP orig = method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id me, id cb) {
-            logLine(@"CRED initWithCallback");
-            return ((id (*)(id, SEL, id))orig)(me, sel, cb);
-        }));
-    }
-    logLine(@"CRED hooks installed");
-}
-
 #pragma mark - receipt
 
 static void hookReceiptURL(void) {
@@ -200,7 +139,7 @@ static void logReceipt(void) {
              (unsigned long)d.length]);
 }
 
-#pragma mark - devicecheck / app attest
+#pragma mark - devicecheck
 
 static void hookDeviceCheck(void) {
     dlopen("/System/Library/Frameworks/DeviceCheck.framework/DeviceCheck", RTLD_LAZY);
@@ -659,8 +598,6 @@ __attribute__((constructor)) static void start(void) {
     hookReceiptURL();
     logReceipt();
     hookDeviceCheck();
-    hookEadpLogger();
-    hookEadpCred();
     installNetHooks();
     logLine(@"ctor done");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
