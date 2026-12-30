@@ -9,36 +9,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release download clean -p '*.ipa' -D .
-      - name: info
+      - name: unpack
         run: |
           python3 - <<'EOF'
-          import zipfile, glob, os, plistlib
+          import zipfile, glob
           ipa = glob.glob("*.ipa")[0]
           with zipfile.ZipFile(ipa) as z:
               z.extractall("work")
-          app = glob.glob("work/Payload/*.app")[0]
-          print("app:", app)
-          d = plistlib.load(open(os.path.join(app, "Info.plist"), "rb"))
-          for k in ["CFBundleIdentifier","CFBundleName","CFBundleDisplayName","CFBundleExecutable",
-                    "CFBundleShortVersionString","CFBundleVersion","MinimumOSVersion",
-                    "UIDeviceFamily","CFBundleSupportedPlatforms","LSRequiresIPhoneOS",
-                    "UIFileSharingEnabled","DTPlatformName","DTSDKName"]:
-              print(k, "=", d.get(k))
-          print("--- dirs ---")
-          for n in sorted(os.listdir(app)):
-              p = os.path.join(app, n)
-              if os.path.isdir(p):
-                  print(n, "->", os.listdir(p)[:12])
-          print("--- big files ---")
-          for n in sorted(os.listdir(app)):
-              p = os.path.join(app, n)
-              if os.path.isfile(p) and os.path.getsize(p) > 300000:
-                  print(n, os.path.getsize(p))
+          print("unpacked", ipa)
           EOF
-      - name: ent
+      - name: strings
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq binutils
           EXE=$(find work -type f -name madden | head -1)
           echo "exe=$EXE"
-          strings -n 5 "$EXE" | grep -E "keychain-access-groups|application-identifier|com\.apple\.developer|aps-environment|get-task-allow|com\.apple\.security|security-application-groups" | sort -u | head -40
+          strings -n 5 "$EXE" > s.txt
+          echo "total $(wc -l < s.txt)"
+          echo "--- EA SERVICE ERROR ---"
+          grep -i "initialize EA service\|EA service" s.txt | sort -u | head -20
+          echo "--- RECEIPT ---"
+          grep -i "receipt" s.txt | sort -u | head -40
+          echo "--- INTEGRITY / ATTEST / JAILBREAK ---"
+          grep -iE "jailbreak|appattest|devicecheck|integrity|tamper|provisioning|isCracked|cracked|piracy" s.txt | sort -u | head -60
+          echo "--- SIGNATURE ---"
+          grep -iE "code ?sign|signatureValid|verifySignature|teamIdentifier|application-identifier" s.txt | sort -u | head -40
