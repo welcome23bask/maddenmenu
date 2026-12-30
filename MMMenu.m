@@ -37,6 +37,7 @@ static void logEnv(void) {
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
     logLine([NSString stringWithFormat:@"env images=%u unity=%d il2cpp=%d bundle=%@ ver=%@ exe=%@",
              n, unity, il2, info[@"CFBundleIdentifier"], info[@"CFBundleShortVersionString"], info[@"CFBundleExecutable"]]);
+    logLine([NSString stringWithFormat:@"idfv=%@", UIDevice.currentDevice.identifierForVendor.UUIDString ?: @"-"]);
 }
 
 static void logEnts(void) {
@@ -65,6 +66,33 @@ static void logKeychain(void) {
     logLine([NSString stringWithFormat:@"keychain add=%d", (int)st]);
 }
 
+static void hookGC(void) {
+    Class gk = NSClassFromString(@"GKLocalPlayer");
+    if (!gk) { logLine(@"gc: no GameKit"); return; }
+    Method m = class_getInstanceMethod(gk, sel_registerName("setAuthenticateHandler:"));
+    if (m) {
+        IMP orig = method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id self, id handler) {
+            void (^wrap)(id, NSError *) = ^(id vc, NSError *err) {
+                logLine([NSString stringWithFormat:@"gc auth err=%@ vc=%d", err ? [NSString stringWithFormat:@"%ld", (long)err.code] : @"-", vc != nil]);
+                if (handler) ((void (^)(id, NSError *))handler)(vc, err);
+            };
+            ((void (*)(id, SEL, id))orig)(self, sel_registerName("setAuthenticateHandler:"), wrap);
+        }));
+        logLine(@"gc hook installed");
+    } else {
+        logLine(@"gc: no setAuthenticateHandler");
+    }
+}
+
+static void logGCState(void) {
+    Class gk = NSClassFromString(@"GKLocalPlayer");
+    if (!gk) return;
+    id lp = ((id (*)(id, SEL))objc_msgSend)((id)gk, sel_registerName("localPlayer"));
+    BOOL auth = ((BOOL (*)(id, SEL))objc_msgSend)(lp, sel_registerName("isAuthenticated"));
+    logLine([NSString stringWithFormat:@"gc state auth=%d", auth]);
+}
+
 static BOOL hasStamina(NSData *d) {
     if (!d || d.length == 0) return NO;
     NSUInteger n = d.length > 6000 ? 6000 : d.length;
@@ -87,6 +115,11 @@ static NSString *snippet(NSData *d) {
     NSUInteger len = s.length - start;
     if (len > 360) len = 360;
     return [s substringWithRange:NSMakeRange(start, len)];
+}
+
+static BOOL eaHost(NSString *h) {
+    return [h containsString:@"centech"] || [h containsString:@"glulive"] ||
+           [h containsString:@"gluops"] || [h containsString:@"ea.com"] || [h containsString:@"ea-mct"];
 }
 
 static void logTraffic(NSString *tag, NSString *host, NSString *path) {
@@ -231,7 +264,10 @@ static MMM *gTarget;
 - (void)forwardInvocation:(NSInvocation *)inv { [inv invokeWithTarget:_t]; }
 
 - (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d {
-    if (hasStamina(d))
+    NSString *h = t.originalRequest.URL.host ?: @"";
+    if (eaHost(h))
+        logLine([NSString stringWithFormat:@"EABODY %@ :: %@", t.originalRequest.URL.path ?: @"", snippet(d)]);
+    else if (hasStamina(d))
         logLine([NSString stringWithFormat:@"RESP %@ :: %@", t.originalRequest.URL.path ?: @"", snippet(d)]);
     if ([_t respondsToSelector:_cmd]) [_t URLSession:s dataTask:t didReceiveData:d];
 }
@@ -260,10 +296,12 @@ static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLR
     logReq(req, nil);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
-        logLine([NSString stringWithFormat:@"RESP %ld %@%@%@", (long)hr.statusCode,
-                 req.URL.host ?: @"", req.URL.path ?: @"",
+        NSString *h = req.URL.host ?: @"";
+        logLine([NSString stringWithFormat:@"RESP %ld %@%@%@", (long)hr.statusCode, h, req.URL.path ?: @"",
                  e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
-        if (hasStamina(d))
+        if (eaHost(h))
+            logLine([NSString stringWithFormat:@"EABODY %@ :: %@", req.URL.path ?: @"", snippet(d)]);
+        else if (hasStamina(d))
             logLine([NSString stringWithFormat:@"RESPBODY %@ :: %@", req.URL.path ?: @"", snippet(d)]);
         if (ch) ch(d, r, e);
     };
@@ -420,9 +458,12 @@ __attribute__((constructor)) static void start(void) {
     logEnv();
     logEnts();
     logKeychain();
+    hookGC();
     installNetHooks();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ logGCState(); });
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
         if (gFreezeOn && gHitCount > 0) writeHits(gFreezeVal);
     }];
