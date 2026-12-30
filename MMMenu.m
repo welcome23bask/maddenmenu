@@ -38,34 +38,76 @@ static int (*p_gai)(const char *, const char *, const struct addrinfo *, struct 
 static int (*p_conn)(int, const struct sockaddr *, socklen_t);
 static CFTypeRef (*p_sectask)(SecTaskRef, CFStringRef, CFErrorRef *);
 
+static int my_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res);
+static int my_connect(int fd, const struct sockaddr *addr, socklen_t len);
+static CFTypeRef my_SecTaskCopy(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
+
+static void *trySym(const char *path, const char *sym) {
+    void *h = dlopen(path, RTLD_LAZY);
+    if (!h) return NULL;
+    return dlsym(h, sym);
+}
+
+static void ensureGai(void) {
+    if (p_gai) return;
+    const char *paths[] = { "/usr/lib/libSystem.B.dylib", "/usr/lib/libsystem_network.dylib",
+                            "/usr/lib/system/libsystem_network.dylib", NULL };
+    for (int i = 0; paths[i]; i++) {
+        void *s = trySym(paths[i], "getaddrinfo");
+        if (s && s != (void *)&my_getaddrinfo) {
+            p_gai = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))s;
+            logLine([NSString stringWithFormat:@"gai via %s", paths[i]]);
+            return;
+        }
+    }
+    logLine(@"gai NOT resolved");
+}
+
+static void ensureConn(void) {
+    if (p_conn) return;
+    const char *paths[] = { "/usr/lib/libSystem.B.dylib", "/usr/lib/libsystem_kernel.dylib",
+                            "/usr/lib/system/libsystem_kernel.dylib", NULL };
+    for (int i = 0; paths[i]; i++) {
+        void *s = trySym(paths[i], "connect");
+        if (s && s != (void *)&my_connect) {
+            p_conn = (int (*)(int, const struct sockaddr *, socklen_t))s;
+            logLine([NSString stringWithFormat:@"conn via %s", paths[i]]);
+            return;
+        }
+    }
+    logLine(@"conn NOT resolved");
+}
+
 static int my_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
     gHookFired = 1;
-    if (!p_gai) {
-        void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-        if (h) p_gai = dlsym(h, "getaddrinfo");
-        if (p_gai == (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))&my_getaddrinfo) p_gai = NULL;
-    }
-    if (node && gDnsSeen) {
+    ensureGai();
+    int rc = -1;
+    if (p_gai) rc = p_gai(node, service, hints, res);
+    if (node) {
         NSString *h = [NSString stringWithUTF8String:node];
         if (h) {
             @synchronized (gDnsSeen) {
                 if (![gDnsSeen containsObject:h]) {
                     [gDnsSeen addObject:h];
-                    logLine([NSString stringWithFormat:@"DNS %@", h]);
+                    NSString *ip = @"-";
+                    if (rc == 0 && res && *res && (*res)->ai_addr) {
+                        char b[64] = {0};
+                        if ((*res)->ai_family == AF_INET)
+                            inet_ntop(AF_INET, &((struct sockaddr_in *)(*res)->ai_addr)->sin_addr, b, sizeof(b));
+                        else if ((*res)->ai_family == AF_INET6)
+                            inet_ntop(AF_INET6, &((struct sockaddr_in6 *)(*res)->ai_addr)->sin6_addr, b, sizeof(b));
+                        if (b[0]) ip = [NSString stringWithUTF8String:b] ?: @"-";
+                    }
+                    logLine([NSString stringWithFormat:@"DNS %@ rc=%d p=%d ip=%@", h, rc, p_gai != NULL, ip]);
                 }
             }
         }
     }
-    if (!p_gai) return -1;
-    return p_gai(node, service, hints, res);
+    return rc;
 }
 
 static int my_connect(int fd, const struct sockaddr *addr, socklen_t len) {
-    if (!p_conn) {
-        void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-        if (h) p_conn = dlsym(h, "connect");
-        if (p_conn == (int (*)(int, const struct sockaddr *, socklen_t))&my_connect) p_conn = NULL;
-    }
+    ensureConn();
     if (addr) {
         char buf[64] = {0};
         if (addr->sa_family == AF_INET) {
@@ -123,27 +165,11 @@ static void selfTestInterpose(void) {
     }
 }
 
-static void hookReceiptURL(void) {
-    Method m = class_getInstanceMethod(NSBundle.class, @selector(appStoreReceiptURL));
-    if (!m) { logLine(@"no appStoreReceiptURL"); return; }
-    IMP orig = method_getImplementation(m);
-    method_setImplementation(m, imp_implementationWithBlock(^NSURL *(id self) {
-        NSURL *u = ((NSURL *(*)(id, SEL))orig)(self, @selector(appStoreReceiptURL));
-        NSString *p = u.path;
-        if (p && [p hasSuffix:@"sandboxReceipt"]) {
-            NSString *dir = [p stringByDeletingLastPathComponent];
-            NSString *np = [dir stringByAppendingPathComponent:@"receipt"];
-            if (![[NSFileManager defaultManager] fileExistsAtPath:np]) {
-                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-                [[@"MMDUMMYRECEIPT" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:np atomically:YES];
-            }
-            static BOOL logged = NO;
-            if (!logged) { logged = YES; logLine([NSString stringWithFormat:@"receiptURL -> %@", np]); }
-            return [NSURL fileURLWithPath:np];
-        }
-        return u;
-    }));
-    logLine(@"receiptURL hooked");
+static void logReceiptURL(void) {
+    NSURL *u = NSBundle.mainBundle.appStoreReceiptURL;
+    logLine([NSString stringWithFormat:@"receiptURL(orig) = %@ exists=%d",
+             u.path ?: @"(nil)",
+             u.path ? (int)[[NSFileManager defaultManager] fileExistsAtPath:u.path] : 0]);
 }
 
 static void logEnv(void) {
@@ -552,9 +578,10 @@ __attribute__((constructor)) static void start(void) {
     logEnv();
     logEnts();
     logKeychain();
-    hookReceiptURL();
+    logReceiptURL();
     installNetHooks();
     selfTestInterpose();
+    logLine(@"ctor done");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
