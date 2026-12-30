@@ -63,31 +63,80 @@ static void logReceipt(void) {
              (unsigned long)d.length]);
 }
 
-@interface MMReceipt : NSObject
-@end
-@implementation MMReceipt
-- (void)requestDidFinish:(id)r {
-    NSURL *u = NSBundle.mainBundle.appStoreReceiptURL;
-    NSData *d = u ? [NSData dataWithContentsOfURL:u] : nil;
-    logLine([NSString stringWithFormat:@"receipt refresh DONE url=%@ size=%lu", u.path ?: @"-", (unsigned long)d.length]);
-}
-- (void)request:(id)r didFailWithError:(NSError *)e {
-    logLine([NSString stringWithFormat:@"receipt refresh FAIL %ld %@", (long)e.code, e.localizedDescription ?: @"-"]);
-}
-@end
+#pragma mark - devicecheck / app attest
 
-static MMReceipt *gReceipt;
+static void hookDeviceCheck(void) {
+    dlopen("/System/Library/Frameworks/DeviceCheck.framework/DeviceCheck", RTLD_LAZY);
 
-static void tryReceiptRefresh(void) {
-    logReceipt();
-    Class c = NSClassFromString(@"SKReceiptRefreshRequest");
-    if (!c) { logLine(@"SKReceiptRefreshRequest missing"); return; }
-    gReceipt = [MMReceipt new];
-    id req = ((id (*)(id, SEL))objc_msgSend)(c, @selector(alloc));
-    req = ((id (*)(id, SEL, id))objc_msgSend)(req, @selector(initWithReceiptProperties:), nil);
-    ((void (*)(id, SEL, id))objc_msgSend)(req, @selector(setDelegate:), gReceipt);
-    ((void (*)(id, SEL))objc_msgSend)(req, @selector(start));
-    logLine(@"receipt refresh started");
+    Class dc = NSClassFromString(@"DCAppAttestService");
+    if (dc) {
+        Method m = class_getClassMethod(dc, @selector(isSupported));
+        if (m) {
+            IMP orig = method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me) {
+                BOOL r = ((BOOL (*)(id, SEL))orig)(me, @selector(isSupported));
+                static BOOL once = NO;
+                if (!once) { once = YES; logLine([NSString stringWithFormat:@"appattest isSupported=%d", r]); }
+                return r;
+            }));
+        }
+        Method g = class_getInstanceMethod(dc, @selector(generateKeyWithCompletionHandler:));
+        if (g) {
+            IMP orig = method_getImplementation(g);
+            method_setImplementation(g, imp_implementationWithBlock(^(id me, id ch) {
+                logLine(@"appattest generateKey called");
+                void (^w)(NSString *, NSError *) = ^(NSString *k, NSError *e) {
+                    logLine([NSString stringWithFormat:@"appattest key=%@ err=%ld", k ?: @"-", (long)e.code]);
+                    if (ch) ((void (^)(NSString *, NSError *))ch)(k, e);
+                };
+                ((void (*)(id, SEL, id))orig)(me, @selector(generateKeyWithCompletionHandler:), w);
+            }));
+        }
+        Method a = class_getInstanceMethod(dc, @selector(attestKey:clientDataHash:completionHandler:));
+        if (a) {
+            IMP orig = method_getImplementation(a);
+            method_setImplementation(a, imp_implementationWithBlock(^(id me, NSString *keyId, NSData *hash, id ch) {
+                logLine([NSString stringWithFormat:@"appattest attest key=%@ len=%lu", keyId ?: @"-", (unsigned long)hash.length]);
+                void (^w)(NSData *, NSError *) = ^(NSData *att, NSError *e) {
+                    logLine([NSString stringWithFormat:@"appattest attest len=%lu err=%ld", (unsigned long)att.length, (long)e.code]);
+                    if (ch) ((void (^)(NSData *, NSError *))ch)(att, e);
+                };
+                ((void (*)(id, SEL, NSString *, NSData *, id))orig)(me, @selector(attestKey:clientDataHash:completionHandler:), keyId, hash, w);
+            }));
+        }
+        logLine(@"appattest hooks installed");
+    } else {
+        logLine(@"DCAppAttestService missing");
+    }
+
+    Class dcd = NSClassFromString(@"DCDevice");
+    if (dcd) {
+        Method s = class_getClassMethod(dcd, @selector(isSupported));
+        if (s) {
+            IMP orig = method_getImplementation(s);
+            method_setImplementation(s, imp_implementationWithBlock(^BOOL(id me) {
+                BOOL r = ((BOOL (*)(id, SEL))orig)(me, @selector(isSupported));
+                static BOOL once = NO;
+                if (!once) { once = YES; logLine([NSString stringWithFormat:@"dcdevice isSupported=%d", r]); }
+                return r;
+            }));
+        }
+        Method t = class_getInstanceMethod(dcd, @selector(generateTokenWithCompletionHandler:));
+        if (t) {
+            IMP orig = method_getImplementation(t);
+            method_setImplementation(t, imp_implementationWithBlock(^(id me, id ch) {
+                logLine(@"dcdevice generateToken called");
+                void (^w)(NSData *, NSError *) = ^(NSData *tok, NSError *e) {
+                    logLine([NSString stringWithFormat:@"dcdevice token len=%lu err=%ld", (unsigned long)tok.length, (long)e.code]);
+                    if (ch) ((void (^)(NSData *, NSError *))ch)(tok, e);
+                };
+                ((void (*)(id, SEL, id))orig)(me, @selector(generateTokenWithCompletionHandler:), w);
+            }));
+        }
+        logLine(@"dcdevice hooks installed");
+    } else {
+        logLine(@"DCDevice missing");
+    }
 }
 
 static void logEnv(void) {
@@ -497,10 +546,9 @@ __attribute__((constructor)) static void start(void) {
     logKeychain();
     hookReceiptURL();
     logReceipt();
+    hookDeviceCheck();
     installNetHooks();
     logLine(@"ctor done");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ tryReceiptRefresh(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
