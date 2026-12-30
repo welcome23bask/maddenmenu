@@ -54,7 +54,8 @@ static void logImages(void) {
 static void logClasses(void) {
     int n = objc_getClassList(NULL, 0);
     if (n <= 0) return;
-    Class *cls = malloc(sizeof(Class) * n);
+    __unsafe_unretained Class *cls = (__unsafe_unretained Class *)malloc(sizeof(Class) * n);
+    if (!cls) return;
     n = objc_getClassList(cls, n);
     int hits = 0;
     for (int i = 0; i < n; i++) {
@@ -73,7 +74,7 @@ static void logClasses(void) {
         }
     }
     logLine([NSString stringWithFormat:@"CLS total=%d of %d", hits, n]);
-    free(cls);
+    free((void *)cls);
 }
 
 #pragma mark - receipt
