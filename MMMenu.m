@@ -32,6 +32,50 @@ static void logLine(NSString *s) {
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
+#pragma mark - bundle recon
+
+static void logImages(void) {
+    uint32_t n = _dyld_image_count();
+    NSString *bundle = NSBundle.mainBundle.bundlePath;
+    int cnt = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        NSString *s = [NSString stringWithUTF8String:nm];
+        if (!s) continue;
+        if ([s hasPrefix:bundle]) {
+            if (cnt < 30) logLine([NSString stringWithFormat:@"IMG %@", [s substringFromIndex:bundle.length]]);
+            cnt++;
+        }
+    }
+    logLine([NSString stringWithFormat:@"IMG total=%d", cnt]);
+}
+
+static void logClasses(void) {
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *cls = malloc(sizeof(Class) * n);
+    n = objc_getClassList(cls, n);
+    int hits = 0;
+    for (int i = 0; i < n; i++) {
+        const char *nm = class_getName(cls[i]);
+        if (!nm) continue;
+        NSString *s = [NSString stringWithUTF8String:nm];
+        if (!s) continue;
+        BOOL want = [s rangeOfString:@"GRPC" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [s rangeOfString:@"EADP" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [s rangeOfString:@"EAConnect" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [s rangeOfString:@"EASDK" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [s rangeOfString:@"Stamina" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        if (want) {
+            if (hits < 30) logLine([NSString stringWithFormat:@"CLS %@", s]);
+            hits++;
+        }
+    }
+    logLine([NSString stringWithFormat:@"CLS total=%d of %d", hits, n]);
+    free(cls);
+}
+
 #pragma mark - receipt
 
 static void hookReceiptURL(void) {
@@ -542,6 +586,8 @@ static void build(void) {
 
 __attribute__((constructor)) static void start(void) {
     logEnv();
+    logImages();
+    logClasses();
     logEnts();
     logKeychain();
     hookReceiptURL();
