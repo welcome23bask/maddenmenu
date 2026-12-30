@@ -89,6 +89,12 @@ static NSString *snippet(NSData *d) {
     return [s substringWithRange:NSMakeRange(start, len)];
 }
 
+static void logTraffic(NSString *tag, NSString *host, NSString *path) {
+    if (!path) path = @"";
+    if (path.length > 90) path = [path substringToIndex:90];
+    logLine([NSString stringWithFormat:@"%@ %@%@", tag, host ?: @"", path]);
+}
+
 #define MAX_HITS 32768
 static uintptr_t gHits[MAX_HITS];
 static int gHitCount = 0;
@@ -229,15 +235,23 @@ static MMM *gTarget;
         logLine([NSString stringWithFormat:@"RESP %@ :: %@", t.originalRequest.URL.path ?: @"", snippet(d)]);
     if ([_t respondsToSelector:_cmd]) [_t URLSession:s dataTask:t didReceiveData:d];
 }
+
+- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e {
+    NSHTTPURLResponse *r = (NSHTTPURLResponse *)t.response;
+    logLine([NSString stringWithFormat:@"RESP %ld %@%@%@", (long)r.statusCode,
+             t.originalRequest.URL.host ?: @"", t.originalRequest.URL.path ?: @"",
+             e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
+    if ([_t respondsToSelector:_cmd]) [_t URLSession:s task:t didCompleteWithError:e];
+}
 @end
 
 static void logReq(NSURLRequest *req, NSData *body) {
     if (!req) return;
     NSData *b = body ?: req.HTTPBody;
     NSString *p = req.URL.path ?: @"";
-    BOOL urlHit = [p rangeOfString:@"stamina" options:NSCaseInsensitiveSearch].location != NSNotFound;
-    if (urlHit || hasStamina(b))
-        logLine([NSString stringWithFormat:@"REQ %@ %@ :: %@", req.HTTPMethod ?: @"?", p, hasStamina(b) ? snippet(b) : @"-"]);
+    logTraffic([NSString stringWithFormat:@"REQ %@", req.HTTPMethod ?: @"?"], req.URL.host, p);
+    if (hasStamina(b))
+        logLine([NSString stringWithFormat:@"REQBODY %@ :: %@", p, snippet(b)]);
 }
 
 static IMP o_ch, o_del, o_plain, o_up, o_upd, o_sess;
@@ -245,8 +259,12 @@ static IMP o_ch, o_del, o_plain, o_up, o_upd, o_sess;
 static id h_ch(id self, SEL _cmd, NSURLRequest *req, void (^ch)(NSData *, NSURLResponse *, NSError *)) {
     logReq(req, nil);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)r;
+        logLine([NSString stringWithFormat:@"RESP %ld %@%@%@", (long)hr.statusCode,
+                 req.URL.host ?: @"", req.URL.path ?: @"",
+                 e ? [NSString stringWithFormat:@" ERR %ld", (long)e.code] : @""]);
         if (hasStamina(d))
-            logLine([NSString stringWithFormat:@"RESP %@ :: %@", req.URL.path ?: @"", snippet(d)]);
+            logLine([NSString stringWithFormat:@"RESPBODY %@ :: %@", req.URL.path ?: @"", snippet(d)]);
         if (ch) ch(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))o_ch)(self, _cmd, req, wrap);
