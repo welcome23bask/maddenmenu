@@ -36,6 +36,8 @@ typedef struct { const void *replacement; const void *replacee; } dyld_interpose
 
 static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 static int (*orig_connect)(int, const struct sockaddr *, socklen_t);
+static CFTypeRef (*orig_SecTaskCopy)(SecTaskRef, CFStringRef, CFErrorRef *);
+static SecTaskRef (*orig_SecTaskCreate)(CFAllocatorRef);
 
 static int my_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
     if (node && gDnsSeen) {
@@ -70,18 +72,66 @@ static int my_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     return orig_connect(fd, addr, len);
 }
 
+static CFTypeRef my_SecTaskCopy(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error) {
+    if (entitlement) {
+        NSString *k = (__bridge NSString *)entitlement;
+        logLine([NSString stringWithFormat:@"SECTASK %@", k ?: @"?"]);
+    }
+    if (!orig_SecTaskCopy) return NULL;
+    return orig_SecTaskCopy(task, entitlement, error);
+}
+
+static SecTaskRef my_SecTaskCreate(CFAllocatorRef a) {
+    logLine(@"SECTASK create");
+    if (!orig_SecTaskCreate) return NULL;
+    return orig_SecTaskCreate(a);
+}
+
 static void installNetInterpose(void) {
     orig_getaddrinfo = dlsym(RTLD_DEFAULT, "getaddrinfo");
     orig_connect = dlsym(RTLD_DEFAULT, "connect");
+    orig_SecTaskCopy = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    orig_SecTaskCreate = dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf");
     void *dyi = dlsym(RTLD_DEFAULT, "dyld_dynamic_interpose");
-    logLine([NSString stringWithFormat:@"interpose gai=%p con=%p dyi=%p", orig_getaddrinfo, orig_connect, dyi]);
+    logLine([NSString stringWithFormat:@"interpose gai=%p con=%p sectask=%p dyi=%p",
+             orig_getaddrinfo, orig_connect, orig_SecTaskCopy, dyi]);
     if (!dyi || !orig_getaddrinfo || !orig_connect) return;
-    dyld_interpose_tuple t[2] = {
+    dyld_interpose_tuple t[4] = {
         { (const void *)&my_getaddrinfo, (const void *)orig_getaddrinfo },
-        { (const void *)&my_connect, (const void *)orig_connect }
+        { (const void *)&my_connect, (const void *)orig_connect },
+        { (const void *)&my_SecTaskCopy, (const void *)orig_SecTaskCopy },
+        { (const void *)&my_SecTaskCreate, (const void *)orig_SecTaskCreate }
     };
-    ((void (*)(const struct mach_header *, const dyld_interpose_tuple *, size_t))dyi)(_dyld_get_image_header(0), t, 2);
+    ((void (*)(const struct mach_header *, const dyld_interpose_tuple *, size_t))dyi)(_dyld_get_image_header(0), t, 4);
     logLine(@"interpose installed");
+}
+
+static void ensureReceipt(void) {
+    NSURL *u = NSBundle.mainBundle.appStoreReceiptURL;
+    logLine([NSString stringWithFormat:@"receipt url=%@", u.path ?: @"nil"]);
+    if (!u) return;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:u.path]) {
+        logLine(@"receipt exists");
+        return;
+    }
+    NSURL *dir = [u URLByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *d = [@"MMDUMMYRECEIPT" dataUsingEncoding:NSUTF8StringEncoding];
+    NSError *e = nil;
+    BOOL ok = [d writeToURL:u options:NSDataWritingAtomic error:&e];
+    logLine([NSString stringWithFormat:@"receipt write ok=%d err=%ld", ok, e ? (long)e.code : 0L]);
+}
+
+static void hookReceiptURL(void) {
+    Method m = class_getInstanceMethod(NSBundle.class, @selector(appStoreReceiptURL));
+    if (!m) { logLine(@"no appStoreReceiptURL"); return; }
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^NSURL *(id self) {
+        NSURL *u = ((NSURL *(*)(id, SEL))orig)(self, @selector(appStoreReceiptURL));
+        logLine([NSString stringWithFormat:@"receiptURL called -> %@", u.path ?: @"nil"]);
+        return u;
+    }));
+    logLine(@"receiptURL hooked");
 }
 
 static void logEnv(void) {
@@ -490,6 +540,8 @@ __attribute__((constructor)) static void start(void) {
     logEnv();
     logEnts();
     logKeychain();
+    ensureReceipt();
+    hookReceiptURL();
     installNetHooks();
     installNetInterpose();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
