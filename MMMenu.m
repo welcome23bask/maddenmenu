@@ -11,6 +11,7 @@
 #import <sys/socket.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
+#import <string.h>
 
 typedef struct __SecTask *SecTaskRef;
 typedef struct __SecCode *SecCodeRef;
@@ -28,6 +29,7 @@ static UILabel *gHitsLabel;
 static UITextField *gValField, *gNewField;
 static UISwitch *gFreezeSw;
 static NSMutableSet *gDnsSeen;
+static volatile int gHookFired;
 
 static void logLine(NSString *s) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -49,6 +51,7 @@ static OSStatus (*orig_SecStaticCodeCheckValidity)(SecStaticCodeRef, SecCSFlags,
 static OSStatus (*orig_SecRequirementCreateWithString)(CFStringRef, SecCSFlags, SecRequirementRef *);
 
 static int my_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+    gHookFired = 1;
     if (node && gDnsSeen) {
         NSString *h = [NSString stringWithUTF8String:node];
         if (h) {
@@ -82,6 +85,7 @@ static int my_connect(int fd, const struct sockaddr *addr, socklen_t len) {
 }
 
 static CFTypeRef my_SecTaskCopy(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error) {
+    gHookFired = 2;
     if (entitlement) {
         NSString *k = (__bridge NSString *)entitlement;
         logLine([NSString stringWithFormat:@"SECTASK %@", k ?: @"?"]);
@@ -149,8 +153,22 @@ static void installInterposes(void) {
         { (const void *)&my_SecStaticCodeCheckValidity, (const void *)orig_SecStaticCodeCheckValidity },
         { (const void *)&my_SecRequirementCreateWithString, (const void *)orig_SecRequirementCreateWithString }
     };
-    ((void (*)(const struct mach_header *, const dyld_interpose_tuple *, size_t))dyi)(_dyld_get_image_header(0), t, 8);
-    logLine(@"interpose installed");
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        if (!mh) continue;
+        ((void (*)(const struct mach_header *, const dyld_interpose_tuple *, size_t))dyi)(mh, t, 8);
+    }
+    logLine([NSString stringWithFormat:@"interpose applied to %u images", n]);
+
+    gHookFired = 0;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    struct addrinfo *res = NULL;
+    int rc = getaddrinfo("localhost", NULL, &hints, &res);
+    logLine([NSString stringWithFormat:@"selftest gai rc=%d hook=%d", rc, gHookFired]);
+    if (res) freeaddrinfo(res);
 }
 
 static void hookReceiptURL(void) {
