@@ -23,8 +23,6 @@ static CGPoint gMenuPos;
 static UILabel *gHitsLabel;
 static UITextField *gValField, *gNewField;
 static UISwitch *gFreezeSw;
-static NSMutableSet *gDnsSeen;
-static volatile int gHookFired;
 
 static void logLine(NSString *s) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -34,142 +32,62 @@ static void logLine(NSString *s) {
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
-static int (*p_gai)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
-static int (*p_conn)(int, const struct sockaddr *, socklen_t);
-static CFTypeRef (*p_sectask)(SecTaskRef, CFStringRef, CFErrorRef *);
+#pragma mark - receipt
 
-static int my_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res);
-static int my_connect(int fd, const struct sockaddr *addr, socklen_t len);
-static CFTypeRef my_SecTaskCopy(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
-
-static void *trySym(const char *path, const char *sym) {
-    void *h = dlopen(path, RTLD_LAZY);
-    if (!h) return NULL;
-    return dlsym(h, sym);
-}
-
-static void ensureGai(void) {
-    if (p_gai) return;
-    const char *paths[] = { "/usr/lib/libSystem.B.dylib", "/usr/lib/libsystem_network.dylib",
-                            "/usr/lib/system/libsystem_network.dylib", NULL };
-    for (int i = 0; paths[i]; i++) {
-        void *s = trySym(paths[i], "getaddrinfo");
-        if (s && s != (void *)&my_getaddrinfo) {
-            p_gai = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))s;
-            logLine([NSString stringWithFormat:@"gai via %s", paths[i]]);
-            return;
-        }
-    }
-    logLine(@"gai NOT resolved");
-}
-
-static void ensureConn(void) {
-    if (p_conn) return;
-    const char *paths[] = { "/usr/lib/libSystem.B.dylib", "/usr/lib/libsystem_kernel.dylib",
-                            "/usr/lib/system/libsystem_kernel.dylib", NULL };
-    for (int i = 0; paths[i]; i++) {
-        void *s = trySym(paths[i], "connect");
-        if (s && s != (void *)&my_connect) {
-            p_conn = (int (*)(int, const struct sockaddr *, socklen_t))s;
-            logLine([NSString stringWithFormat:@"conn via %s", paths[i]]);
-            return;
-        }
-    }
-    logLine(@"conn NOT resolved");
-}
-
-static int my_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
-    gHookFired = 1;
-    ensureGai();
-    int rc = -1;
-    if (p_gai) rc = p_gai(node, service, hints, res);
-    if (node) {
-        NSString *h = [NSString stringWithUTF8String:node];
-        if (h) {
-            @synchronized (gDnsSeen) {
-                if (![gDnsSeen containsObject:h]) {
-                    [gDnsSeen addObject:h];
-                    NSString *ip = @"-";
-                    if (rc == 0 && res && *res && (*res)->ai_addr) {
-                        char b[64] = {0};
-                        if ((*res)->ai_family == AF_INET)
-                            inet_ntop(AF_INET, &((struct sockaddr_in *)(*res)->ai_addr)->sin_addr, b, sizeof(b));
-                        else if ((*res)->ai_family == AF_INET6)
-                            inet_ntop(AF_INET6, &((struct sockaddr_in6 *)(*res)->ai_addr)->sin6_addr, b, sizeof(b));
-                        if (b[0]) ip = [NSString stringWithUTF8String:b] ?: @"-";
-                    }
-                    logLine([NSString stringWithFormat:@"DNS %@ rc=%d p=%d ip=%@", h, rc, p_gai != NULL, ip]);
-                }
+static void hookReceiptURL(void) {
+    Method m = class_getInstanceMethod(NSBundle.class, @selector(appStoreReceiptURL));
+    if (!m) { logLine(@"no appStoreReceiptURL"); return; }
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^NSURL *(id self) {
+        NSURL *u = ((NSURL *(*)(id, SEL))orig)(self, @selector(appStoreReceiptURL));
+        NSString *p = u.path;
+        if (p && [p hasSuffix:@"sandboxReceipt"]) {
+            NSString *np = [[p stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"receipt"];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:np]) {
+                static BOOL logged = NO;
+                if (!logged) { logged = YES; logLine([NSString stringWithFormat:@"receiptURL -> %@", np]); }
+                return [NSURL fileURLWithPath:np];
             }
         }
-    }
-    return rc;
+        return u;
+    }));
+    logLine(@"receiptURL hooked");
 }
 
-static int my_connect(int fd, const struct sockaddr *addr, socklen_t len) {
-    ensureConn();
-    if (addr) {
-        char buf[64] = {0};
-        if (addr->sa_family == AF_INET) {
-            const struct sockaddr_in *a = (const struct sockaddr_in *)addr;
-            inet_ntop(AF_INET, &a->sin_addr, buf, sizeof(buf));
-            logLine([NSString stringWithFormat:@"CONN %s:%d", buf, ntohs(a->sin_port)]);
-        } else if (addr->sa_family == AF_INET6) {
-            const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)addr;
-            inet_ntop(AF_INET6, &a->sin6_addr, buf, sizeof(buf));
-            logLine([NSString stringWithFormat:@"CONN6 [%s]:%d", buf, ntohs(a->sin6_port)]);
-        }
-    }
-    if (!p_conn) return -1;
-    return p_conn(fd, addr, len);
-}
-
-static CFTypeRef my_SecTaskCopy(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error) {
-    gHookFired = 2;
-    if (!p_sectask) {
-        void *h = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
-        if (h) p_sectask = dlsym(h, "SecTaskCopyValueForEntitlement");
-        if (p_sectask == (CFTypeRef (*)(SecTaskRef, CFStringRef, CFErrorRef *))&my_SecTaskCopy) p_sectask = NULL;
-    }
-    if (entitlement) {
-        NSString *k = (__bridge NSString *)entitlement;
-        logLine([NSString stringWithFormat:@"SECTASK %@", k ?: @"?"]);
-    }
-    if (!p_sectask) return NULL;
-    return p_sectask(task, entitlement, error);
-}
-
-__attribute__((used)) static struct { const void *replacement; const void *replacee; }
-_ii_gai __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_getaddrinfo, (const void *)&getaddrinfo };
-__attribute__((used)) static struct { const void *replacement; const void *replacee; }
-_ii_conn __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_connect, (const void *)&connect };
-__attribute__((used)) static struct { const void *replacement; const void *replacee; }
-_ii_task __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_SecTaskCopy, (const void *)&SecTaskCopyValueForEntitlement };
-
-static void selfTestInterpose(void) {
-    gHookFired = 0;
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    struct addrinfo *res = NULL;
-    int rc = getaddrinfo("localhost", NULL, &hints, &res);
-    logLine([NSString stringWithFormat:@"selftest gai rc=%d hook=%d", rc, gHookFired]);
-    if (res) freeaddrinfo(res);
-    gHookFired = 0;
-    SecTaskRef t = SecTaskCreateFromSelf(kCFAllocatorDefault);
-    if (t) {
-        CFTypeRef v = SecTaskCopyValueForEntitlement(t, CFSTR("application-identifier"), NULL);
-        logLine([NSString stringWithFormat:@"selftest sectask hook=%d val=%@", gHookFired, v ? (__bridge id)v : @"(null)"]);
-        if (v) CFRelease(v);
-        CFRelease((CFTypeRef)t);
-    }
-}
-
-static void logReceiptURL(void) {
+static void logReceipt(void) {
     NSURL *u = NSBundle.mainBundle.appStoreReceiptURL;
-    logLine([NSString stringWithFormat:@"receiptURL(orig) = %@ exists=%d",
+    NSData *d = u ? [NSData dataWithContentsOfURL:u] : nil;
+    logLine([NSString stringWithFormat:@"receipt url=%@ exists=%d size=%lu",
              u.path ?: @"(nil)",
-             u.path ? (int)[[NSFileManager defaultManager] fileExistsAtPath:u.path] : 0]);
+             u.path ? (int)[[NSFileManager defaultManager] fileExistsAtPath:u.path] : 0,
+             (unsigned long)d.length]);
+}
+
+@interface MMReceipt : NSObject
+@end
+@implementation MMReceipt
+- (void)requestDidFinish:(id)r {
+    NSURL *u = NSBundle.mainBundle.appStoreReceiptURL;
+    NSData *d = u ? [NSData dataWithContentsOfURL:u] : nil;
+    logLine([NSString stringWithFormat:@"receipt refresh DONE url=%@ size=%lu", u.path ?: @"-", (unsigned long)d.length]);
+}
+- (void)request:(id)r didFailWithError:(NSError *)e {
+    logLine([NSString stringWithFormat:@"receipt refresh FAIL %ld %@", (long)e.code, e.localizedDescription ?: @"-"]);
+}
+@end
+
+static MMReceipt *gReceipt;
+
+static void tryReceiptRefresh(void) {
+    logReceipt();
+    Class c = NSClassFromString(@"SKReceiptRefreshRequest");
+    if (!c) { logLine(@"SKReceiptRefreshRequest missing"); return; }
+    gReceipt = [MMReceipt new];
+    id req = ((id (*)(id, SEL))objc_msgSend)(c, @selector(alloc));
+    req = ((id (*)(id, SEL, id))objc_msgSend)(req, @selector(initWithReceiptProperties:), nil);
+    ((void (*)(id, SEL, id))objc_msgSend)(req, @selector(setDelegate:), gReceipt);
+    ((void (*)(id, SEL))objc_msgSend)(req, @selector(start));
+    logLine(@"receipt refresh started");
 }
 
 static void logEnv(void) {
@@ -574,14 +492,15 @@ static void build(void) {
 }
 
 __attribute__((constructor)) static void start(void) {
-    gDnsSeen = [NSMutableSet set];
     logEnv();
     logEnts();
     logKeychain();
-    logReceiptURL();
+    hookReceiptURL();
+    logReceipt();
     installNetHooks();
-    selfTestInterpose();
     logLine(@"ctor done");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ tryReceiptRefresh(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
