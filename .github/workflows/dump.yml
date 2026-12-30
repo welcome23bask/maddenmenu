@@ -18,19 +18,25 @@ jobs:
               z.extractall("work")
           print("unpacked", ipa)
           EOF
-      - name: strings
+      - name: findmsg
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq binutils
-          EXE=$(find work -type f -name madden | head -1)
-          echo "exe=$EXE"
-          strings -n 5 "$EXE" > s.txt
-          echo "total $(wc -l < s.txt)"
-          echo "--- EA SERVICE ERROR ---"
-          grep -i "initialize EA service\|EA service" s.txt | sort -u | head -20
-          echo "--- RECEIPT ---"
-          grep -i "receipt" s.txt | sort -u | head -40
-          echo "--- INTEGRITY / ATTEST / JAILBREAK ---"
-          grep -iE "jailbreak|appattest|devicecheck|integrity|tamper|provisioning|isCracked|cracked|piracy" s.txt | sort -u | head -60
-          echo "--- SIGNATURE ---"
-          grep -iE "code ?sign|signatureValid|verifySignature|teamIdentifier|application-identifier" s.txt | sort -u | head -40
+          python3 - <<'EOF'
+          import os
+          needles = [b"EA service", b"Failed to initialize", b"initialize EA"]
+          for root, dirs, files in os.walk("work/Payload"):
+              for f in files:
+                  p = os.path.join(root, f)
+                  try:
+                      d = open(p, "rb").read()
+                  except Exception:
+                      continue
+                  for nd in needles:
+                      i = d.find(nd)
+                      if i >= 0:
+                          print("== %s @ %d [%s]" % (p, i, nd.decode()))
+                          print(repr(d[max(0, i - 100):i + 160]))
+                          break
+          EOF
+      - name: binaries
+        run: |
+          find work/Payload -maxdepth 4 -type f -size +2000000 -exec ls -la {} \; | sort -k5 -n | tail -25
