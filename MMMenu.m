@@ -45,68 +45,107 @@ static void redirectOutput(void) {
     logLine(@"output redirected");
 }
 
-#pragma mark - tapjoy offer wall
+#pragma mark - offerwall
 
-static void dumpTapjoyManager(void) {
-    Class c = NSClassFromString(@"GluAdsTapjoyOfferWallManager");
-    if (!c) { logLine(@"WALL class missing"); return; }
+static void dumpClassMethods(Class c, const char *tag) {
     unsigned int n = 0;
     Method *ms = class_copyMethodList(c, &n);
-    logLine([NSString stringWithFormat:@"WALL -%u", n]);
-    for (unsigned int i = 0; i < n; i++)
-        logLine([NSString stringWithFormat:@"WALL - %@  %s", NSStringFromSelector(method_getName(ms[i])), method_getTypeEncoding(ms[i])]);
+    logLine([NSString stringWithFormat:@"%s -%u %s", tag, n, class_getName(c)]);
+    for (unsigned int i = 0; i < n && i < 30; i++)
+        logLine([NSString stringWithFormat:@"%s - %@  %s", tag, NSStringFromSelector(method_getName(ms[i])), method_getTypeEncoding(ms[i])]);
     free(ms);
     Class mc = object_getClass(c);
     ms = class_copyMethodList(mc, &n);
-    logLine([NSString stringWithFormat:@"WALL +%u", n]);
-    for (unsigned int i = 0; i < n; i++)
-        logLine([NSString stringWithFormat:@"WALL + %@  %s", NSStringFromSelector(method_getName(ms[i])), method_getTypeEncoding(ms[i])]);
+    logLine([NSString stringWithFormat:@"%s +%u %s", tag, n, class_getName(c)]);
+    for (unsigned int i = 0; i < n && i < 30; i++)
+        logLine([NSString stringWithFormat:@"%s + %@  %s", tag, NSStringFromSelector(method_getName(ms[i])), method_getTypeEncoding(ms[i])]);
     free(ms);
 }
 
-static void triggerOfferWall(void) {
-    Class c = NSClassFromString(@"GluAdsTapjoyOfferWallManager");
-    if (!c) { logLine(@"WALL class missing"); return; }
+static void dumpOfferwallClasses(void) {
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    __unsafe_unretained Class *cls = (__unsafe_unretained Class *)malloc(sizeof(Class) * n);
+    if (!cls) return;
+    n = objc_getClassList(cls, n);
+    int hits = 0;
+    for (int i = 0; i < n; i++) {
+        const char *nm = class_getName(cls[i]);
+        if (!nm) continue;
+        NSString *s = [NSString stringWithUTF8String:nm];
+        if (!s) continue;
+        if ([s rangeOfString:@"offerwall" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            if (hits < 6) dumpClassMethods(cls[i], "OW");
+            hits++;
+        }
+    }
+    logLine([NSString stringWithFormat:@"OW classes=%d", hits]);
+    free((void *)cls);
+}
 
-    id inst = nil;
-    NSArray *sharedSels = @[@"sharedInstance", @"sharedManager", @"defaultManager", @"shared", @"manager"];
-    for (NSString *sn in sharedSels) {
+static id sharedInstanceOf(Class c) {
+    NSArray *sels = @[@"sharedInstance", @"sharedManager", @"defaultManager", @"shared", @"instance", @"manager"];
+    for (NSString *sn in sels) {
         SEL s = NSSelectorFromString(sn);
-        if (class_getClassMethod(c, s)) {
-            inst = ((id (*)(id, SEL))objc_msgSend)(c, s);
-            if (inst) { logLine([NSString stringWithFormat:@"WALL inst via +%@", sn]); break; }
+        Method m = class_getClassMethod(c, s);
+        if (!m) continue;
+        NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+        if (sig.numberOfArguments != 2) continue;
+        id r = ((id (*)(id, SEL))objc_msgSend)(c, s);
+        if (r) {
+            logLine([NSString stringWithFormat:@"OW inst %@ via +%@", NSStringFromClass(c), sn]);
+            return r;
         }
     }
-    if (!inst) { logLine(@"WALL no shared instance"); return; }
+    return nil;
+}
 
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(c, &n);
-    for (unsigned int i = 0; i < n; i++) {
-        SEL sel = method_getName(ms[i]);
-        NSString *name = NSStringFromSelector(sel);
-        NSString *low = name.lowercaseString;
-        if (!([low containsString:@"show"] && [low containsString:@"offer"])) continue;
-        NSMethodSignature *sig = [inst methodSignatureForSelector:sel];
-        NSUInteger na = sig ? sig.numberOfArguments : 0;
-        if (na == 2) {
-            logLine([NSString stringWithFormat:@"WALL call %@", name]);
-            ((void (*)(id, SEL))objc_msgSend)(inst, sel);
-            free(ms);
-            return;
-        }
-        if (na == 3) {
-            const char *t = [sig getArgumentTypeAtIndex:2];
-            if (t && t[0] == '@') {
-                logLine([NSString stringWithFormat:@"WALL call %@ OfferWall", name]);
-                ((void (*)(id, SEL, id))objc_msgSend)(inst, sel, @"OfferWall");
+static BOOL tryShow(Class c, id inst) {
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1 && !inst) continue;
+        Class target = pass == 0 ? object_getClass(c) : c;
+        id receiver = pass == 0 ? (id)c : inst;
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(target, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            SEL sel = method_getName(ms[i]);
+            NSString *name = NSStringFromSelector(sel);
+            NSString *low = name.lowercaseString;
+            if (!([low containsString:@"show"] && [low containsString:@"offer"])) continue;
+            NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(ms[i])];
+            NSUInteger na = sig ? sig.numberOfArguments : 0;
+            if (na == 2) {
+                logLine([NSString stringWithFormat:@"OW call %@%@", pass == 0 ? @"+" : @"-", name]);
+                ((void (*)(id, SEL))objc_msgSend)(receiver, sel);
                 free(ms);
-                return;
+                return YES;
             }
+            if (na == 3) {
+                const char *t = [sig getArgumentTypeAtIndex:2];
+                if (t && t[0] == '@') {
+                    logLine([NSString stringWithFormat:@"OW call %@%@ OfferWall", pass == 0 ? @"+" : @"-", name]);
+                    ((void (*)(id, SEL, id))objc_msgSend)(receiver, sel, @"OfferWall");
+                    free(ms);
+                    return YES;
+                }
+            }
+            logLine([NSString stringWithFormat:@"OW skip %@ args=%lu", name, (unsigned long)na]);
         }
-        logLine([NSString stringWithFormat:@"WALL skip %@ args=%lu", name, (unsigned long)na]);
+        free(ms);
     }
-    free(ms);
-    logLine(@"WALL no show method found");
+    return NO;
+}
+
+static void triggerOfferWall(void) {
+    NSArray *names = @[@"UADSOfferwall", @"GluAdsTapjoyOfferWallManager", @"GluAdsTapjoy"];
+    for (NSString *cn in names) {
+        Class c = NSClassFromString(cn);
+        if (!c) { logLine([NSString stringWithFormat:@"OW %@ missing", cn]); continue; }
+        id inst = sharedInstanceOf(c);
+        if (tryShow(c, inst)) return;
+        logLine([NSString stringWithFormat:@"OW %@ no show method", cn]);
+    }
+    logLine(@"OW nothing to call");
 }
 
 #pragma mark - keychain access group fix
@@ -669,7 +708,7 @@ __attribute__((constructor)) static void start(void) {
     logReceipt();
     hookDeviceCheck();
     installNetHooks();
-    dumpTapjoyManager();
+    dumpOfferwallClasses();
     logLine(@"ctor done");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
