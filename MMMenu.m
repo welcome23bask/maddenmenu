@@ -106,29 +106,25 @@ static void installNetInterpose(void) {
     logLine(@"interpose installed");
 }
 
-static void ensureReceipt(void) {
-    NSURL *u = NSBundle.mainBundle.appStoreReceiptURL;
-    logLine([NSString stringWithFormat:@"receipt url=%@", u.path ?: @"nil"]);
-    if (!u) return;
-    if ([[NSFileManager defaultManager] fileExistsAtPath:u.path]) {
-        logLine(@"receipt exists");
-        return;
-    }
-    NSURL *dir = [u URLByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSData *d = [@"MMDUMMYRECEIPT" dataUsingEncoding:NSUTF8StringEncoding];
-    NSError *e = nil;
-    BOOL ok = [d writeToURL:u options:NSDataWritingAtomic error:&e];
-    logLine([NSString stringWithFormat:@"receipt write ok=%d err=%ld", ok, e ? (long)e.code : 0L]);
-}
-
+/* make the app look like a production App Store install: .../StoreKit/receipt instead of .../sandboxReceipt */
 static void hookReceiptURL(void) {
     Method m = class_getInstanceMethod(NSBundle.class, @selector(appStoreReceiptURL));
     if (!m) { logLine(@"no appStoreReceiptURL"); return; }
     IMP orig = method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^NSURL *(id self) {
         NSURL *u = ((NSURL *(*)(id, SEL))orig)(self, @selector(appStoreReceiptURL));
-        logLine([NSString stringWithFormat:@"receiptURL called -> %@", u.path ?: @"nil"]);
+        NSString *p = u.path;
+        if (p && [p hasSuffix:@"sandboxReceipt"]) {
+            NSString *dir = [p stringByDeletingLastPathComponent];
+            NSString *np = [dir stringByAppendingPathComponent:@"receipt"];
+            if (![[NSFileManager defaultManager] fileExistsAtPath:np]) {
+                [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                [[@"MMDUMMYRECEIPT" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:np atomically:YES];
+            }
+            static BOOL logged = NO;
+            if (!logged) { logged = YES; logLine([NSString stringWithFormat:@"receiptURL -> %@", np]); }
+            return [NSURL fileURLWithPath:np];
+        }
         return u;
     }));
     logLine(@"receiptURL hooked");
@@ -540,7 +536,6 @@ __attribute__((constructor)) static void start(void) {
     logEnv();
     logEnts();
     logKeychain();
-    ensureReceipt();
     hookReceiptURL();
     installNetHooks();
     installNetInterpose();
