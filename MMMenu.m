@@ -45,6 +45,52 @@ static void redirectOutput(void) {
     logLine(@"output redirected");
 }
 
+#pragma mark - passthrough window
+
+@interface MMWindow : UIWindow
+@end
+@implementation MMWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    if (v == self.rootViewController.view) return nil;
+    return v;
+}
+@end
+
+#pragma mark - ATT / IDFA
+
+static void logATT(void) {
+    Class att = NSClassFromString(@"ATTrackingManager");
+    if (att) {
+        SEL s = NSSelectorFromString(@"trackingAuthorizationStatus");
+        if (class_getClassMethod(att, s)) {
+            NSInteger st = ((NSInteger (*)(id, SEL))objc_msgSend)(att, s);
+            logLine([NSString stringWithFormat:@"ATT status=%ld", (long)st]);
+        } else {
+            logLine(@"ATT class found, no status method");
+        }
+    } else {
+        logLine(@"ATTrackingManager missing");
+    }
+
+    Class asim = NSClassFromString(@"ASIdentifierManager");
+    if (asim) {
+        SEL sh = NSSelectorFromString(@"sharedManager");
+        if (class_getClassMethod(asim, sh)) {
+            id mgr = ((id (*)(id, SEL))objc_msgSend)(asim, sh);
+            if (mgr) {
+                SEL ad = NSSelectorFromString(@"advertisingIdentifier");
+                if ([mgr respondsToSelector:ad]) {
+                    id uuid = ((id (*)(id, SEL))objc_msgSend)(mgr, ad);
+                    logLine([NSString stringWithFormat:@"IDFA=%@", uuid ? [uuid description] : @"-"]);
+                }
+            }
+        }
+    } else {
+        logLine(@"ASIdentifierManager missing");
+    }
+}
+
 #pragma mark - offerwall
 
 static void dumpClassMethods(Class c, const char *tag) {
@@ -476,6 +522,10 @@ static void writeHits(int32_t value) {
     logLine(@"WALL tapped");
     triggerOfferWall();
 }
+- (void)attTapped:(id)s {
+    logLine(@"ATT tapped");
+    logATT();
+}
 @end
 static MMM *gTarget;
 
@@ -640,7 +690,7 @@ static void build(void) {
     }
     gMenuPos = CGPointMake(10, 60);
     gTarget = [MMM new];
-    gMenuWin = [[UIWindow alloc] initWithWindowScene:sc];
+    gMenuWin = [[MMWindow alloc] initWithWindowScene:sc];
     gMenuWin.windowLevel = UIWindowLevelAlert + 101;
     gMenuWin.backgroundColor = UIColor.clearColor;
     gMenuWin.frame = CGRectMake(gMenuPos.x, gMenuPos.y, 320, 240);
@@ -701,6 +751,7 @@ static void build(void) {
     [gPanel addSubview:l3];
 
     [gPanel addSubview:mkBtn(CGRectMake(8, 190, 110, 34), @"WALL", @selector(wallTapped:))];
+    [gPanel addSubview:mkBtn(CGRectMake(130, 190, 110, 34), @"ATT", @selector(attTapped:))];
 }
 
 __attribute__((constructor)) static void start(void) {
@@ -708,6 +759,7 @@ __attribute__((constructor)) static void start(void) {
     logEnv();
     logEnts();
     logKeychain();
+    logATT();
     hookReceiptURL();
     logReceipt();
     hookDeviceCheck();
