@@ -1,0 +1,48 @@
+name: earncash
+on: [workflow_dispatch]
+jobs:
+  earncash:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: get ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download clean -p '*.ipa' -D .
+      - name: unpack
+        run: |
+          python3 - <<'EOF'
+          import zipfile, glob
+          ipa = glob.glob("*.ipa")[0]
+          with zipfile.ZipFile(ipa) as z:
+              z.extractall("work")
+          print("unpacked", ipa)
+          EOF
+      - name: grep
+        run: |
+          python3 - <<'EOF'
+          import os
+          needles = [b"Earn Cash", b"EARN CASH", b"EarnCash", b"earn_cash", b"earnCash",
+                     b"Earn MC", b"EarnMC", b"earn_mc", b"EARN_MC", b"Earn Rewards", b"EARN REWARDS",
+                     b"EarnRewards", b"earn_rewards", b"Free MC", b"free_mc"]
+          for root, dirs, files in os.walk("work/Payload"):
+              for f in files:
+                  p = os.path.join(root, f)
+                  try:
+                      d = open(p, "rb").read()
+                  except Exception:
+                      continue
+                  for nd in needles:
+                      start = 0
+                      shown = 0
+                      while shown < 3:
+                          i = d.find(nd, start)
+                          if i < 0:
+                              break
+                          s = d[max(0, i - 120):i + 200]
+                          s = "".join(chr(c) if 32 <= c < 127 else "." for c in s)
+                          print("%s | %s | %s" % (p.replace("work/Payload/", ""), nd.decode(), s))
+                          shown += 1
+                          start = i + 1
+          print("done")
+          EOF
