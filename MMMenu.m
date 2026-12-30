@@ -7,6 +7,7 @@
 #import <Security/Security.h>
 #import <dlfcn.h>
 #import <unistd.h>
+#import <fcntl.h>
 #import <netdb.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -28,52 +29,59 @@ static void logLine(NSString *s) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *p = [docs stringByAppendingPathComponent:@"mm.log"];
     NSString *old = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    if (old.length > 16000) old = [old substringFromIndex:old.length - 16000];
+    if (old.length > 20000) old = [old substringFromIndex:old.length - 20000];
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
-#pragma mark - bundle recon
-
-static void logImages(void) {
-    uint32_t n = _dyld_image_count();
-    NSString *bundle = NSBundle.mainBundle.bundlePath;
-    int cnt = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (!nm) continue;
-        NSString *s = [NSString stringWithUTF8String:nm];
-        if (!s) continue;
-        if ([s hasPrefix:bundle]) {
-            if (cnt < 30) logLine([NSString stringWithFormat:@"IMG %@", [s substringFromIndex:bundle.length]]);
-            cnt++;
-        }
+static void redirectOutput(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *p = [docs stringByAppendingPathComponent:@"out.log"];
+    int fd = open(p.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        close(fd);
     }
-    logLine([NSString stringWithFormat:@"IMG total=%d", cnt]);
+    logLine(@"output redirected");
 }
 
-static void logClasses(void) {
+#pragma mark - ea class dump
+
+static void dumpClass(Class c) {
+    if (!c) return;
+    const char *cn = class_getName(c);
+    Class sup = class_getSuperclass(c);
+    logLine([NSString stringWithFormat:@"== %s : %s", cn, sup ? class_getName(sup) : "nil"]);
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    for (unsigned int i = 0; i < n && i < 20; i++)
+        logLine([NSString stringWithFormat:@"  - %@", NSStringFromSelector(method_getName(ms[i]))]);
+    free(ms);
+    Class mc = object_getClass(c);
+    ms = class_copyMethodList(mc, &n);
+    for (unsigned int i = 0; i < n && i < 20; i++)
+        logLine([NSString stringWithFormat:@"  + %@", NSStringFromSelector(method_getName(ms[i]))]);
+    free(ms);
+}
+
+static void dumpEaClasses(void) {
     int n = objc_getClassList(NULL, 0);
     if (n <= 0) return;
     __unsafe_unretained Class *cls = (__unsafe_unretained Class *)malloc(sizeof(Class) * n);
     if (!cls) return;
     n = objc_getClassList(cls, n);
-    int hits = 0;
+    int done = 0;
     for (int i = 0; i < n; i++) {
         const char *nm = class_getName(cls[i]);
         if (!nm) continue;
-        NSString *s = [NSString stringWithUTF8String:nm];
-        if (!s) continue;
-        BOOL want = [s rangeOfString:@"GRPC" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                    [s rangeOfString:@"EADP" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                    [s rangeOfString:@"EAConnect" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                    [s rangeOfString:@"EASDK" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                    [s rangeOfString:@"Stamina" options:NSCaseInsensitiveSearch].location != NSNotFound;
-        if (want) {
-            if (hits < 30) logLine([NSString stringWithFormat:@"CLS %@", s]);
-            hits++;
+        if (strncmp(nm, "Eadp", 4) == 0 ||
+            strcmp(nm, "PegasusKit.GRPCClient") == 0 ||
+            strcmp(nm, "GRPCURLSessionTransportInternal.URLSessionTransport") == 0) {
+            dumpClass(cls[i]);
+            done++;
         }
     }
-    logLine([NSString stringWithFormat:@"CLS total=%d of %d", hits, n]);
+    logLine([NSString stringWithFormat:@"DUMP classes=%d", done]);
     free((void *)cls);
 }
 
@@ -586,9 +594,9 @@ static void build(void) {
 }
 
 __attribute__((constructor)) static void start(void) {
+    redirectOutput();
     logEnv();
-    logImages();
-    logClasses();
+    dumpEaClasses();
     logEnts();
     logKeychain();
     hookReceiptURL();
