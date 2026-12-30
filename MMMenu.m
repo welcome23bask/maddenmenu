@@ -14,11 +14,6 @@
 #import <string.h>
 
 typedef struct __SecTask *SecTaskRef;
-typedef struct __SecCode *SecCodeRef;
-typedef struct __SecStaticCode *SecStaticCodeRef;
-typedef struct __SecRequirement *SecRequirementRef;
-typedef uint32_t SecCSFlags;
-
 extern SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
 extern CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
 
@@ -39,19 +34,17 @@ static void logLine(NSString *s) {
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
-typedef struct { const void *replacement; const void *replacee; } dyld_interpose_tuple;
-
-static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
-static int (*orig_connect)(int, const struct sockaddr *, socklen_t);
-static CFTypeRef (*orig_SecTaskCopy)(SecTaskRef, CFStringRef, CFErrorRef *);
-static OSStatus (*orig_SecCodeCopySelf)(SecCSFlags, SecCodeRef *);
-static OSStatus (*orig_SecCodeCopySigningInfo)(SecCodeRef, SecCSFlags, CFDictionaryRef *);
-static OSStatus (*orig_SecStaticCodeCreateWithPath)(CFURLRef, SecCSFlags, SecStaticCodeRef *);
-static OSStatus (*orig_SecStaticCodeCheckValidity)(SecStaticCodeRef, SecCSFlags, SecRequirementRef);
-static OSStatus (*orig_SecRequirementCreateWithString)(CFStringRef, SecCSFlags, SecRequirementRef *);
+static int (*p_gai)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+static int (*p_conn)(int, const struct sockaddr *, socklen_t);
+static CFTypeRef (*p_sectask)(SecTaskRef, CFStringRef, CFErrorRef *);
 
 static int my_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
     gHookFired = 1;
+    if (!p_gai) {
+        void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+        if (h) p_gai = dlsym(h, "getaddrinfo");
+        if (p_gai == (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))&my_getaddrinfo) p_gai = NULL;
+    }
     if (node && gDnsSeen) {
         NSString *h = [NSString stringWithUTF8String:node];
         if (h) {
@@ -63,11 +56,16 @@ static int my_getaddrinfo(const char *node, const char *service, const struct ad
             }
         }
     }
-    if (!orig_getaddrinfo) return -1;
-    return orig_getaddrinfo(node, service, hints, res);
+    if (!p_gai) return -1;
+    return p_gai(node, service, hints, res);
 }
 
 static int my_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (!p_conn) {
+        void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+        if (h) p_conn = dlsym(h, "connect");
+        if (p_conn == (int (*)(int, const struct sockaddr *, socklen_t))&my_connect) p_conn = NULL;
+    }
     if (addr) {
         char buf[64] = {0};
         if (addr->sa_family == AF_INET) {
@@ -80,87 +78,33 @@ static int my_connect(int fd, const struct sockaddr *addr, socklen_t len) {
             logLine([NSString stringWithFormat:@"CONN6 [%s]:%d", buf, ntohs(a->sin6_port)]);
         }
     }
-    if (!orig_connect) return -1;
-    return orig_connect(fd, addr, len);
+    if (!p_conn) return -1;
+    return p_conn(fd, addr, len);
 }
 
 static CFTypeRef my_SecTaskCopy(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error) {
     gHookFired = 2;
+    if (!p_sectask) {
+        void *h = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+        if (h) p_sectask = dlsym(h, "SecTaskCopyValueForEntitlement");
+        if (p_sectask == (CFTypeRef (*)(SecTaskRef, CFStringRef, CFErrorRef *))&my_SecTaskCopy) p_sectask = NULL;
+    }
     if (entitlement) {
         NSString *k = (__bridge NSString *)entitlement;
         logLine([NSString stringWithFormat:@"SECTASK %@", k ?: @"?"]);
     }
-    if (!orig_SecTaskCopy) return NULL;
-    return orig_SecTaskCopy(task, entitlement, error);
+    if (!p_sectask) return NULL;
+    return p_sectask(task, entitlement, error);
 }
 
-static OSStatus my_SecCodeCopySelf(SecCSFlags flags, SecCodeRef *self) {
-    logLine(@"SECCODE CopySelf");
-    if (!orig_SecCodeCopySelf) return -1;
-    return orig_SecCodeCopySelf(flags, self);
-}
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+_ii_gai __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_getaddrinfo, (const void *)&getaddrinfo };
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+_ii_conn __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_connect, (const void *)&connect };
+__attribute__((used)) static struct { const void *replacement; const void *replacee; }
+_ii_task __attribute__((section("__DATA,__interpose"))) = { (const void *)&my_SecTaskCopy, (const void *)&SecTaskCopyValueForEntitlement };
 
-static OSStatus my_SecCodeCopySigningInfo(SecCodeRef code, SecCSFlags flags, CFDictionaryRef *info) {
-    if (!orig_SecCodeCopySigningInfo) return -1;
-    OSStatus st = orig_SecCodeCopySigningInfo(code, flags, info);
-    if (info && *info) {
-        NSDictionary *d = (__bridge NSDictionary *)*info;
-        logLine([NSString stringWithFormat:@"SECCODE info id=%@ team=%@", d[@"identifier"] ?: @"-", d[@"teamidentifier"] ?: @"-"]);
-    } else {
-        logLine([NSString stringWithFormat:@"SECCODE info st=%d", (int)st]);
-    }
-    return st;
-}
-
-static OSStatus my_SecStaticCodeCreateWithPath(CFURLRef path, SecCSFlags flags, SecStaticCodeRef *staticCode) {
-    logLine([NSString stringWithFormat:@"SECCODE createWithPath %@", (__bridge NSURL *)path]);
-    if (!orig_SecStaticCodeCreateWithPath) return -1;
-    return orig_SecStaticCodeCreateWithPath(path, flags, staticCode);
-}
-
-static OSStatus my_SecStaticCodeCheckValidity(SecStaticCodeRef code, SecCSFlags flags, SecRequirementRef req) {
-    if (!orig_SecStaticCodeCheckValidity) return -1;
-    OSStatus st = orig_SecStaticCodeCheckValidity(code, flags, req);
-    logLine([NSString stringWithFormat:@"SECCODE checkValidity st=%d flags=%u", (int)st, (unsigned)flags]);
-    return st;
-}
-
-static OSStatus my_SecRequirementCreateWithString(CFStringRef text, SecCSFlags flags, SecRequirementRef *req) {
-    logLine([NSString stringWithFormat:@"SECCODE requirement %@", (__bridge NSString *)text]);
-    if (!orig_SecRequirementCreateWithString) return -1;
-    return orig_SecRequirementCreateWithString(text, flags, req);
-}
-
-static void installInterposes(void) {
-    orig_getaddrinfo = dlsym(RTLD_DEFAULT, "getaddrinfo");
-    orig_connect = dlsym(RTLD_DEFAULT, "connect");
-    orig_SecTaskCopy = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
-    orig_SecCodeCopySelf = dlsym(RTLD_DEFAULT, "SecCodeCopySelf");
-    orig_SecCodeCopySigningInfo = dlsym(RTLD_DEFAULT, "SecCodeCopySigningInformation");
-    orig_SecStaticCodeCreateWithPath = dlsym(RTLD_DEFAULT, "SecStaticCodeCreateWithPath");
-    orig_SecStaticCodeCheckValidity = dlsym(RTLD_DEFAULT, "SecStaticCodeCheckValidity");
-    orig_SecRequirementCreateWithString = dlsym(RTLD_DEFAULT, "SecRequirementCreateWithString");
-    void *dyi = dlsym(RTLD_DEFAULT, "dyld_dynamic_interpose");
-    logLine([NSString stringWithFormat:@"interpose dyi=%p code=%p", dyi, orig_SecCodeCopySelf]);
-    if (!dyi) return;
-    dyld_interpose_tuple t[8] = {
-        { (const void *)&my_getaddrinfo, (const void *)orig_getaddrinfo },
-        { (const void *)&my_connect, (const void *)orig_connect },
-        { (const void *)&my_SecTaskCopy, (const void *)orig_SecTaskCopy },
-        { (const void *)&my_SecCodeCopySelf, (const void *)orig_SecCodeCopySelf },
-        { (const void *)&my_SecCodeCopySigningInfo, (const void *)orig_SecCodeCopySigningInfo },
-        { (const void *)&my_SecStaticCodeCreateWithPath, (const void *)orig_SecStaticCodeCreateWithPath },
-        { (const void *)&my_SecStaticCodeCheckValidity, (const void *)orig_SecStaticCodeCheckValidity },
-        { (const void *)&my_SecRequirementCreateWithString, (const void *)orig_SecRequirementCreateWithString }
-    };
-    uint32_t n = _dyld_image_count();
-    for (uint32_t i = 0; i < n; i++) {
-        const struct mach_header *mh = _dyld_get_image_header(i);
-        if (!mh) continue;
-        ((void (*)(const struct mach_header *, const dyld_interpose_tuple *, size_t))dyi)(mh, t, 8);
-    }
-    logLine([NSString stringWithFormat:@"interpose applied to %u images", n]);
-
+static void selfTestInterpose(void) {
     gHookFired = 0;
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -169,6 +113,14 @@ static void installInterposes(void) {
     int rc = getaddrinfo("localhost", NULL, &hints, &res);
     logLine([NSString stringWithFormat:@"selftest gai rc=%d hook=%d", rc, gHookFired]);
     if (res) freeaddrinfo(res);
+    gHookFired = 0;
+    SecTaskRef t = SecTaskCreateFromSelf(kCFAllocatorDefault);
+    if (t) {
+        CFTypeRef v = SecTaskCopyValueForEntitlement(t, CFSTR("application-identifier"), NULL);
+        logLine([NSString stringWithFormat:@"selftest sectask hook=%d val=%@", gHookFired, v ? (__bridge id)v : @"(null)"]);
+        if (v) CFRelease(v);
+        CFRelease((CFTypeRef)t);
+    }
 }
 
 static void hookReceiptURL(void) {
@@ -602,7 +554,7 @@ __attribute__((constructor)) static void start(void) {
     logKeychain();
     hookReceiptURL();
     installNetHooks();
-    installInterposes();
+    selfTestInterpose();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
