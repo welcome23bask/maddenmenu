@@ -7,7 +7,6 @@
 #import <Security/Security.h>
 #import <dlfcn.h>
 #import <unistd.h>
-#import <netdb.h>
 
 typedef struct __SecTask *SecTaskRef;
 extern SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
@@ -19,7 +18,6 @@ static CGPoint gMenuPos;
 static UILabel *gHitsLabel;
 static UITextField *gValField, *gNewField;
 static UISwitch *gFreezeSw;
-static NSMutableSet *gDnsSeen;
 
 static void logLine(NSString *s) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -28,33 +26,6 @@ static void logLine(NSString *s) {
     if (old.length > 16000) old = [old substringFromIndex:old.length - 16000];
     [[old stringByAppendingFormat:@"%@\n", s] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
-
-static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
-
-static int my_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
-    if (node) {
-        NSString *h = [NSString stringWithUTF8String:node];
-        if (h) {
-            @synchronized (gDnsSeen) {
-                if (![gDnsSeen containsObject:h]) {
-                    [gDnsSeen addObject:h];
-                    logLine([NSString stringWithFormat:@"DNS %@", h]);
-                }
-            }
-        }
-    }
-    if (!orig_getaddrinfo) orig_getaddrinfo = dlsym(RTLD_NEXT, "getaddrinfo");
-    if (!orig_getaddrinfo) return -1;
-    return orig_getaddrinfo(node, service, hints, res);
-}
-
-__attribute__((used)) static struct {
-    const void *replacement;
-    const void *replacee;
-} _interpose_getaddrinfo __attribute__((section("__DATA,__interpose"))) = {
-    (const void *)&my_getaddrinfo,
-    (const void *)&getaddrinfo
-};
 
 static void logEnv(void) {
     uint32_t n = _dyld_image_count();
@@ -94,6 +65,33 @@ static void logKeychain(void) {
     SecItemDelete((__bridge CFDictionaryRef)q);
     OSStatus st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
     logLine([NSString stringWithFormat:@"keychain add=%d", (int)st]);
+}
+
+static void hookGC(void) {
+    Class gk = NSClassFromString(@"GKLocalPlayer");
+    if (!gk) { logLine(@"gc: no GameKit"); return; }
+    Method m = class_getInstanceMethod(gk, sel_registerName("setAuthenticateHandler:"));
+    if (m) {
+        IMP orig = method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id self, id handler) {
+            void (^wrap)(id, NSError *) = ^(id vc, NSError *err) {
+                logLine([NSString stringWithFormat:@"gc auth err=%@ vc=%d", err ? [NSString stringWithFormat:@"%ld", (long)err.code] : @"-", vc != nil]);
+                if (handler) ((void (^)(id, NSError *))handler)(vc, err);
+            };
+            ((void (*)(id, SEL, id))orig)(self, sel_registerName("setAuthenticateHandler:"), wrap);
+        }));
+        logLine(@"gc hook installed");
+    } else {
+        logLine(@"gc: no setAuthenticateHandler");
+    }
+}
+
+static void logGCState(void) {
+    Class gk = NSClassFromString(@"GKLocalPlayer");
+    if (!gk) return;
+    id lp = ((id (*)(id, SEL))objc_msgSend)((id)gk, sel_registerName("localPlayer"));
+    BOOL auth = ((BOOL (*)(id, SEL))objc_msgSend)(lp, sel_registerName("isAuthenticated"));
+    logLine([NSString stringWithFormat:@"gc state auth=%d", auth]);
 }
 
 static BOOL hasStamina(NSData *d) {
@@ -458,13 +456,15 @@ static void build(void) {
 }
 
 __attribute__((constructor)) static void start(void) {
-    gDnsSeen = [NSMutableSet set];
     logEnv();
     logEnts();
     logKeychain();
+    hookGC();
     installNetHooks();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ logGCState(); });
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
         if (gFreezeOn && gHitCount > 0) writeHits(gFreezeVal);
     }];
