@@ -13,6 +13,11 @@
 #import <arpa/inet.h>
 
 typedef struct __SecTask *SecTaskRef;
+typedef struct __SecCode *SecCodeRef;
+typedef struct __SecStaticCode *SecStaticCodeRef;
+typedef struct __SecRequirement *SecRequirementRef;
+typedef uint32_t SecCSFlags;
+
 extern SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
 extern CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
 
